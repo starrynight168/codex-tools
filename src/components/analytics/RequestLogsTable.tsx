@@ -72,10 +72,12 @@ export function RequestLogsTable({
   locale,
   refreshKey,
   dateFilter,
+  updatedAt,
 }: {
   locale: string;
   refreshKey?: number;
   dateFilter?: DateRangeFilter;
+  updatedAt?: number;
 }) {
   const [page, setPage] = useState(0);
   const [jumpInput, setJumpInput] = useState("");
@@ -199,6 +201,9 @@ export function RequestLogsTable({
                 `共 ${new Intl.NumberFormat(locale).format(total)} 条 · 第 ${page + 1} / ${totalPages} 页`,
                 `${total} total · Page ${page + 1} / ${totalPages}`,
               )}
+              {updatedAt
+                ? ` · ${t("更新于", "Updated")} ${formatTime(updatedAt, locale)}`
+                : ""}
             </span>
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
               <button

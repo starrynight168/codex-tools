@@ -8,7 +8,6 @@ import { RequestLogsTable } from "./analytics/RequestLogsTable";
 import { ModelBreakdownTable } from "./analytics/ModelBreakdownTable";
 import type { CodexModelUsage } from "../types/app";
 import {
-  formatDateTime,
   formatNumber,
   progressStageLabel,
 } from "./analytics/formatting";
@@ -95,6 +94,7 @@ export function AnalyticsPanel({
                   locale={locale}
                   refreshKey={tokenUsage?.updatedAt}
                   dateFilter={appliedDateFilter}
+                  updatedAt={tokenUsage?.updatedAt ?? analytics?.updatedAt}
                 />
               ),
             },
@@ -112,32 +112,6 @@ export function AnalyticsPanel({
         />
         {!loading && (!analytics || analytics.eventCount === 0) ? (
           <p className="analyticsNoResults">{text.emptyDescription}</p>
-        ) : null}
-        {analytics ? (
-          <footer className="analyticsFoot">
-            <span>
-              {text.updated}: {formatDateTime(analytics.updatedAt, locale)}
-            </span>
-            <span>
-              {text.sourceFiles}: {analytics.sourcePathCount}
-            </span>
-            {analytics.failedPathCount > 0 ? (
-              <span>
-                {text.failedSources}: {analytics.failedPathCount}
-              </span>
-            ) : null}
-            {analytics.unresolvedForkCount > 0 ? (
-              <span>
-                {text.unresolvedForks}: {analytics.unresolvedForkCount}
-              </span>
-            ) : null}
-            {analytics.unresolvedUsageEventCount > 0 ? (
-              <span>
-                {text.usageAnomalies}: {analytics.unresolvedUsageEventCount}
-              </span>
-            ) : null}
-            <span title={analytics.pricingSource}>{text.pricingEstimate}</span>
-          </footer>
         ) : null}
       </div>
     </PageFrame>
