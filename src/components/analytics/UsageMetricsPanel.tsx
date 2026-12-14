@@ -219,7 +219,6 @@ export function UsageMetricsPanel({
 
   useEffect(() => {
     if (!rangeLo || !rangeHi) {
-      setSelDetail(null);
       return;
     }
     let cancelled = false;
@@ -244,7 +243,6 @@ export function UsageMetricsPanel({
 
   useEffect(() => {
     if (!appliedFilter) {
-      setAppliedDetail(null);
       return;
     }
     let cancelled = false;
@@ -267,15 +265,18 @@ export function UsageMetricsPanel({
     };
   }, [appliedFilter, snapshot?.updatedAt]);
 
+  const activeSelDetail = rangeLo && rangeHi ? selDetail : null;
+  const activeAppliedDetail = appliedFilter ? appliedDetail : null;
+
   const metrics = appliedFilter
-    ? appliedDetail?.metrics
+    ? activeAppliedDetail?.metrics
     : pickMetrics(snapshot, rangeKey);
   const models = useMemo(
     () =>
       appliedFilter
-        ? (appliedDetail?.models ?? EMPTY_MODELS)
+        ? (activeAppliedDetail?.models ?? EMPTY_MODELS)
         : (snapshot?.modelsByRange?.[rangeKey] ?? EMPTY_MODELS),
-    [appliedFilter, appliedDetail?.models, snapshot?.modelsByRange, rangeKey],
+    [appliedFilter, activeAppliedDetail?.models, snapshot?.modelsByRange, rangeKey],
   );
 
   useEffect(() => {
@@ -287,8 +288,8 @@ export function UsageMetricsPanel({
   let chartTitle = "";
   let chartSubtitle = "";
 
-  if (appliedFilter && appliedDetail && appliedDetail.hourly.length > 0) {
-    bars = appliedDetail.hourly.map((h) => ({
+  if (appliedFilter && activeAppliedDetail && activeAppliedDetail.hourly.length > 0) {
+    bars = activeAppliedDetail.hourly.map((h) => ({
       key: h.label,
       label: h.label,
       requests: h.requests,
@@ -366,7 +367,7 @@ export function UsageMetricsPanel({
   }, [Boolean(calendar), heatmapOpen]);
 
   const selHourlyMax = Math.max(
-    ...(selDetail?.hourly.map((h) => h.realTotalTokens) ?? [1]),
+    ...(activeSelDetail?.hourly.map((h) => h.realTotalTokens) ?? [1]),
     1,
   );
 
@@ -596,7 +597,7 @@ export function UsageMetricsPanel({
                     </small>
                   </div>
 
-                  {rangeLo && rangeHi && selDetail ? (
+                  {rangeLo && rangeHi && activeSelDetail ? (
                     <div className="analyticsUsageDayDetail">
                       <div className="analyticsUsageDayDetailHead">
                         <strong>
@@ -638,23 +639,23 @@ export function UsageMetricsPanel({
                         <div>
                           <span>Tokens</span>
                           <strong style={{ color: "#c2511b" }}>
-                            {formatTokenCount(selDetail.metrics.realTotalTokens, locale)}
+                            {formatTokenCount(activeSelDetail.metrics.realTotalTokens, locale)}
                           </strong>
                         </div>
                         <div>
                           <span>{t("请求数", "Requests")}</span>
-                          <strong>{formatReqCount(selDetail.metrics.requests, locale)}</strong>
+                          <strong>{formatReqCount(activeSelDetail.metrics.requests, locale)}</strong>
                         </div>
                         <div>
                           <span>{t("成本", "Cost")}</span>
-                          <strong>{formatCost(selDetail.metrics.totalCostUsd)}</strong>
+                          <strong>{formatCost(activeSelDetail.metrics.totalCostUsd)}</strong>
                         </div>
                         <div>
                           <span>{t("缓存命中率", "Cache hit")}</span>
-                          <strong>{formatPercent(selDetail.metrics.cacheHitRate)}</strong>
+                          <strong>{formatPercent(activeSelDetail.metrics.cacheHitRate)}</strong>
                         </div>
                       </div>
-                      {selDetail.hourly.some((h) => h.requests > 0) ? (
+                      {activeSelDetail.hourly.some((h) => h.requests > 0) ? (
                         <div className="analyticsUsageDayHourly">
                           <div className="analyticsUsageTrendHead">
                             <span>Tokens · {t("按小时", "By hour")}</span>
@@ -697,7 +698,7 @@ export function UsageMetricsPanel({
                               </div>
                             ) : null}
                             <div className="analyticsUsageTrendBars" style={{ height: 108 }}>
-                              {selDetail.hourly.map((h) => {
+                              {activeSelDetail.hourly.map((h) => {
                                 const pct =
                                   h.realTotalTokens > 0
                                     ? Math.max(
@@ -747,7 +748,7 @@ export function UsageMetricsPanel({
                             <span>23:00</span>
                           </div>
                         </div>
-                      ) : rangeLo === rangeHi && selDetail.metrics.requests > 0 ? (
+                      ) : rangeLo === rangeHi && activeSelDetail.metrics.requests > 0 ? (
                         <div className="analyticsUsageRollupNote">
                           <span>ⓘ</span>
                           <div>

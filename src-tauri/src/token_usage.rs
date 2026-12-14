@@ -1567,6 +1567,9 @@ struct ParsedTokenSessionFile {
     parent_thread_id: Option<String>,
     creator_account_id: Option<String>,
     cwd: Option<String>,
+    last_model: Option<String>,
+    last_service_tier: Option<String>,
+    last_reasoning_effort: Option<String>,
     identity_trusted: bool,
     header_checked: bool,
     record_hashes: Vec<u64>,
@@ -2200,6 +2203,9 @@ fn parse_token_session_file(path: &Path) -> Result<CachedTokenUsageFile, String>
         parent_thread_id: None,
         creator_account_id: None,
         cwd: None,
+        last_model: None,
+        last_service_tier: None,
+        last_reasoning_effort: None,
         identity_trusted: false,
         header_checked: false,
         record_hashes: Vec::new(),
@@ -2275,9 +2281,9 @@ fn parse_token_session_lines<R: BufRead>(
     reader: &mut R,
     parsed: &mut ParsedTokenSessionFile,
 ) -> Result<(), String> {
-    let mut current_model: Option<String> = None;
-    let mut current_service_tier: Option<String> = None;
-    let mut current_reasoning_effort: Option<String> = None;
+    let mut current_model = parsed.last_model.clone();
+    let mut current_service_tier = parsed.last_service_tier.clone();
+    let mut current_reasoning_effort = parsed.last_reasoning_effort.clone();
     loop {
         let mut line = String::new();
         let read = reader
@@ -2363,6 +2369,9 @@ fn parse_token_session_lines<R: BufRead>(
             parsed.events.push(event);
         }
     }
+    parsed.last_model = current_model;
+    parsed.last_service_tier = current_service_tier;
+    parsed.last_reasoning_effort = current_reasoning_effort;
     Ok(())
 }
 

@@ -82,7 +82,7 @@ export function RequestLogsTable({
   const [page, setPage] = useState(0);
   const [jumpInput, setJumpInput] = useState("");
   const [data, setData] = useState<CodexUsageEventsPage | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<CodexUsageEventRow | null>(null);
   const [copied, setCopied] = useState(false);
@@ -90,14 +90,11 @@ export function RequestLogsTable({
   const zh = (locale ?? "").toLowerCase().startsWith("zh");
   const t = (z: string, e: string) => (zh ? z : e);
 
-  useEffect(() => {
-    setPage(0);
-  }, [dateFilter?.startDate, dateFilter?.endDate]);
+  const requestKey = `${page}:${refreshKey ?? 0}:${dateFilter?.startDate ?? ""}:${dateFilter?.endDate ?? ""}`;
+  const loading = loadedKey !== requestKey;
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    setError(null);
     invoke<CodexUsageEventsPage>("get_codex_usage_events_page", {
       offset: page * PAGE_SIZE,
       limit: PAGE_SIZE,
@@ -107,22 +104,20 @@ export function RequestLogsTable({
       .then((res) => {
         if (!cancelled) {
           setData(res);
+          setError(null);
+          setLoadedKey(requestKey);
         }
       })
       .catch((err) => {
         if (!cancelled) {
           setError(String(err));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false);
+          setLoadedKey(requestKey);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [page, refreshKey, dateFilter?.startDate, dateFilter?.endDate]);
+  }, [page, refreshKey, dateFilter?.startDate, dateFilter?.endDate, requestKey]);
 
   const total = data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));

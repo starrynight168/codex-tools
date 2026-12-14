@@ -369,7 +369,7 @@ fn import_cc_switch_db_if_needed(conn: &mut Connection, cc_db_path: &Path) -> Re
     {
         let mut stmt = cc_conn
             .prepare(
-                "SELECT request_id, model, request_model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                "SELECT request_id, NULLIF(session_id, ''), model, request_model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                         CAST(input_cost_usd AS REAL), CAST(output_cost_usd AS REAL), CAST(cache_read_cost_usd AS REAL), CAST(cache_creation_cost_usd AS REAL),
                         CAST(total_cost_usd AS REAL), created_at, COALESCE(duration_ms, latency_ms), first_token_ms, CAST(cost_multiplier AS REAL), status_code
                  FROM proxy_request_logs
@@ -380,22 +380,23 @@ fn import_cc_switch_db_if_needed(conn: &mut Connection, cc_db_path: &Path) -> Re
             .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2).unwrap_or(None),
-                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(1).unwrap_or(None),
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3).unwrap_or(None),
                     row.get::<_, i64>(4)?,
                     row.get::<_, i64>(5)?,
                     row.get::<_, i64>(6)?,
-                    row.get::<_, Option<f64>>(7).unwrap_or(None),
+                    row.get::<_, i64>(7)?,
                     row.get::<_, Option<f64>>(8).unwrap_or(None),
                     row.get::<_, Option<f64>>(9).unwrap_or(None),
                     row.get::<_, Option<f64>>(10).unwrap_or(None),
-                    row.get::<_, f64>(11).unwrap_or(0.0),
-                    row.get::<_, i64>(12)?,
-                    row.get::<_, Option<i64>>(13).unwrap_or(None),
+                    row.get::<_, Option<f64>>(11).unwrap_or(None),
+                    row.get::<_, f64>(12).unwrap_or(0.0),
+                    row.get::<_, i64>(13)?,
                     row.get::<_, Option<i64>>(14).unwrap_or(None),
-                    row.get::<_, Option<f64>>(15).unwrap_or(None).unwrap_or(1.0),
-                    row.get::<_, Option<i64>>(16).unwrap_or(None),
+                    row.get::<_, Option<i64>>(15).unwrap_or(None),
+                    row.get::<_, Option<f64>>(16).unwrap_or(None).unwrap_or(1.0),
+                    row.get::<_, Option<i64>>(17).unwrap_or(None),
                 ))
             })
             .map_err(|error| format!("读取 cc-switch proxy_request_logs 失败: {error}"))?;
@@ -403,6 +404,7 @@ fn import_cc_switch_db_if_needed(conn: &mut Connection, cc_db_path: &Path) -> Re
         for row in rows {
             let (
                 req_id,
+                explicit_sid,
                 raw_model,
                 req_model,
                 raw_in,
@@ -420,7 +422,8 @@ fn import_cc_switch_db_if_needed(conn: &mut Connection, cc_db_path: &Path) -> Re
                 cost_multiplier,
                 status_code,
             ) = row.map_err(|error| format!("解析 cc-switch 明细行失败: {error}"))?;
-            let sid = extract_session_id_from_request_id(&req_id).to_string();
+            let sid = explicit_sid
+                .unwrap_or_else(|| extract_session_id_from_request_id(&req_id).to_string());
             let model = {
                 let normalized = normalize_codex_model(&raw_model);
                 if normalized.is_empty() {
@@ -753,7 +756,6 @@ pub(crate) fn query_usage_range_detail(
     } else {
         Vec::new()
     };
-    let mut event_by_date_model: HashMap<(String, String), MetricsAcc> = HashMap::new();
 
     {
         let mut stmt = conn
@@ -787,15 +789,9 @@ pub(crate) fn query_usage_range_detail(
             let cr = cr.max(0) as u64;
             let cc = cc.max(0) as u64;
             total_acc.add_counts(1, fresh_in, out, cr, cc, cost);
-            let m_acc = models_map.entry(model.clone()).or_default();
+            let m_acc = models_map.entry(model).or_default();
             m_acc.add_counts(1, fresh_in, out, cr, cc, cost);
             m_acc.observe_perf(out, dur, ttft);
-            if let Some(d) = local_date_key(ts) {
-                event_by_date_model
-                    .entry((d, model))
-                    .or_default()
-                    .add_counts(1, fresh_in, out, cr, cc, cost);
-            }
             if is_single_day {
                 let hour_idx = ((ts - start_ts) / 3600).clamp(0, 23) as usize;
                 hourly_acc[hour_idx].add_counts(1, fresh_in, out, cr, cc, cost);
@@ -827,34 +823,18 @@ pub(crate) fn query_usage_range_detail(
             .map_err(|error| format!("执行区间日聚合查询失败: {error}"))?;
 
         for row in rows {
-            let (date, model, reqs, fresh_in, out, cr, cc, cost) =
+            let (_date, model, reqs, fresh_in, out, cr, cc, cost) =
                 row.map_err(|error| format!("解析区间日聚合失败: {error}"))?;
             let reqs = reqs.max(0) as usize;
             let fresh_in = fresh_in.max(0) as u64;
             let out = out.max(0) as u64;
             let cr = cr.max(0) as u64;
             let cc = cc.max(0) as u64;
-            let (add_reqs, add_fresh, add_out, add_cr, add_cc, add_cost) =
-                if let Some(ev) = event_by_date_model.get(&(date, model.clone())) {
-                    if reqs <= ev.requests {
-                        continue;
-                    }
-                    (
-                        reqs.saturating_sub(ev.requests),
-                        fresh_in.saturating_sub(ev.fresh_input),
-                        out.saturating_sub(ev.output),
-                        cr.saturating_sub(ev.cache_read),
-                        cc.saturating_sub(ev.cache_creation),
-                        (cost - ev.cost).max(0.0),
-                    )
-                } else {
-                    (reqs, fresh_in, out, cr, cc, cost)
-                };
-            total_acc.add_counts(add_reqs, add_fresh, add_out, add_cr, add_cc, add_cost);
+            total_acc.add_counts(reqs, fresh_in, out, cr, cc, cost);
             models_map
                 .entry(model)
                 .or_default()
-                .add_counts(add_reqs, add_fresh, add_out, add_cr, add_cc, add_cost);
+                .add_counts(reqs, fresh_in, out, cr, cc, cost);
         }
     }
 
@@ -1068,7 +1048,6 @@ fn aggregate_usage_from_conn(
     let mut hourly_24h_acc: Vec<MetricsAcc> = vec![MetricsAcc::default(); 24];
     let current_hour_start = now - now.rem_euclid(3600);
     let rolling_start = current_hour_start.saturating_sub(23 * 3600);
-    let mut event_by_date_model: HashMap<(String, String), MetricsAcc> = HashMap::new();
 
     {
         let mut stmt = conn
@@ -1133,10 +1112,6 @@ fn aggregate_usage_from_conn(
                 m_acc.observe_perf(out, dur, ttft);
             }
             if let Some(date) = local_date_key(ts) {
-                event_by_date_model
-                    .entry((date.clone(), model))
-                    .or_default()
-                    .add_counts(1, fresh_in, out, cr, cc, cost);
                 daily
                     .entry(date)
                     .or_default()
@@ -1184,78 +1159,48 @@ fn aggregate_usage_from_conn(
             let out = out.max(0) as u64;
             let cr = cr.max(0) as u64;
             let cc = cc.max(0) as u64;
-            let (add_reqs, add_fresh, add_out, add_cr, add_cc, add_cost) =
-                if let Some(ev) = event_by_date_model.get(&(date.clone(), model.clone())) {
-                    if reqs <= ev.requests {
-                        continue;
-                    }
-                    (
-                        reqs.saturating_sub(ev.requests),
-                        fresh_in.saturating_sub(ev.fresh_input),
-                        out.saturating_sub(ev.output),
-                        cr.saturating_sub(ev.cache_read),
-                        cc.saturating_sub(ev.cache_creation),
-                        (cost - ev.cost).max(0.0),
-                    )
-                } else {
-                    (reqs, fresh_in, out, cr, cc, cost)
-                };
 
-            let day_end_ts = date_range_to_epoch(&date, &date).map(|(_, end)| end);
-            let total_input = add_fresh.saturating_add(add_cr);
+            // 与 cc-switch 一致：仅当该日完整落在滚动时间窗内（day_start_ts >= start）才计入该窗口
+            let day_start_ts = date_range_to_epoch(&date, &date).map(|(start, _)| start);
+            let total_input = fresh_in.saturating_add(cr);
             let totals = CodexTokenTotals {
                 input_tokens: total_input,
-                cached_input_tokens: add_cr,
-                output_tokens: add_out,
+                cached_input_tokens: cr,
+                output_tokens: out,
                 reasoning_output_tokens: 0,
-                total_tokens: total_input.saturating_add(add_out),
+                total_tokens: total_input.saturating_add(out),
             };
-            if let Some(end_ts) = day_end_ts {
-                if end_ts >= last_24h_start {
+            if let Some(start_ts) = day_start_ts {
+                if start_ts >= last_24h_start {
                     summary.last_24h.add(&totals);
                 }
-                if end_ts >= last_3d_start {
+                if start_ts >= last_3d_start {
                     summary.last_3d.add(&totals);
                 }
-                if end_ts >= last_7d_start {
+                if start_ts >= last_7d_start {
                     summary.last_7d.add(&totals);
                 }
-                if end_ts >= last_30d_start {
+                if start_ts >= last_30d_start {
                     summary.last_30d.add(&totals);
                 }
             }
             for (i, start) in range_starts.iter().enumerate() {
                 if let Some(start) = start {
-                    match day_end_ts {
-                        Some(end_ts) if end_ts >= *start => {}
+                    match day_start_ts {
+                        Some(dts) if dts >= *start => {}
                         _ => continue,
                     }
                 }
-                range_totals[i].add_counts(
-                    add_reqs,
-                    add_fresh,
-                    add_out,
-                    add_cr,
-                    add_cc,
-                    add_cost,
-                );
-                range_models[i].entry(model.clone()).or_default().add_counts(
-                    add_reqs,
-                    add_fresh,
-                    add_out,
-                    add_cr,
-                    add_cc,
-                    add_cost,
-                );
+                range_totals[i].add_counts(reqs, fresh_in, out, cr, cc, cost);
+                range_models[i]
+                    .entry(model.clone())
+                    .or_default()
+                    .add_counts(reqs, fresh_in, out, cr, cc, cost);
             }
-            daily.entry(date).or_default().add_counts(
-                add_reqs,
-                add_fresh,
-                add_out,
-                add_cr,
-                add_cc,
-                add_cost,
-            );
+            daily
+                .entry(date)
+                .or_default()
+                .add_counts(reqs, fresh_in, out, cr, cc, cost);
         }
     }
 
@@ -1356,6 +1301,7 @@ mod tests {
                 "
                 CREATE TABLE proxy_request_logs (
                     request_id TEXT PRIMARY KEY,
+                    session_id TEXT,
                     app_type TEXT NOT NULL,
                     model TEXT NOT NULL,
                     request_model TEXT,
@@ -1394,9 +1340,9 @@ mod tests {
             // 与 local_events 重叠的一条 + 一条已删日志的历史明细
             cc.execute(
                 "INSERT INTO proxy_request_logs VALUES
-                 ('codex_session:thread-v1:sid-1:1', 'codex', 'gpt-6-luna', 'gpt-6-luna', 1000, 100, 800, 0, '0.002', '0.005', '0.003', '0', '0.01', 1797200000, 1000, NULL, 200, '1', 200),
-                 ('codex_session:thread-v1:sid-old:1', 'codex', 'gpt-6.2-sol', 'gpt-6.2-sol', 2000, 200, 1500, 0, '0.01', '0.01', '0.005', '0', '0.05', 1797150000, NULL, 2000, 300, '2', 200),
-                 ('agy:1', 'agy', 'claude-sonnet', 'claude-sonnet', 99999, 9999, 0, 0, '1', '1', '0', '0', '9.99', 1797200000, NULL, NULL, NULL, '1', 200)",
+                 ('codex_session:thread-v1:sid-1:1', 'sid-1', 'codex', 'gpt-6-luna', 'gpt-6-luna', 1000, 100, 800, 0, '0.002', '0.005', '0.003', '0', '0.01', 1797200000, 1000, NULL, 200, '1', 200),
+                 ('codex_session:thread-v1:sid-old:1', 'sid-old', 'codex', 'gpt-6.2-sol', 'gpt-6.2-sol', 2000, 200, 1500, 0, '0.01', '0.01', '0.005', '0', '0.05', 1797150000, NULL, 2000, 300, '2', 200),
+                 ('agy:1', NULL, 'agy', 'claude-sonnet', 'claude-sonnet', 99999, 9999, 0, 0, '1', '1', '0', '0', '9.99', 1797200000, NULL, NULL, NULL, '1', 200)",
                 [],
             )
             .expect("insert proxy logs");

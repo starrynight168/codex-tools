@@ -91,6 +91,11 @@ export function AnalyticsPanel({
                 tokenUsage?.ranges?.allTime.requests,
               content: (
                 <RequestLogsTable
+                  key={
+                    appliedDateFilter
+                      ? `${appliedDateFilter.startDate}-${appliedDateFilter.endDate}`
+                      : "all"
+                  }
                   locale={locale}
                   refreshKey={tokenUsage?.updatedAt}
                   dateFilter={appliedDateFilter}
