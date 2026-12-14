@@ -186,16 +186,19 @@ export function UsageMetricsPanel({
     cell: CalendarCell;
     x: number;
     y: number;
+    w: number;
   } | null>(null);
   const [hoverBar, setHoverBar] = useState<{
     point: BarPoint;
     x: number;
     y: number;
+    w: number;
   } | null>(null);
   const [hoverDayBar, setHoverDayBar] = useState<{
     point: BarPoint;
     x: number;
     y: number;
+    w: number;
   } | null>(null);
   const [selDetail, setSelDetail] = useState<CodexUsageRangeDetail | null>(null);
   const [appliedDetail, setAppliedDetail] =
@@ -491,16 +494,16 @@ export function UsageMetricsPanel({
                 </div>
               </div>
               {heatmapOpen ? (
-                <div
-                  className="analyticsUsageCalWrap"
-                  onMouseLeave={() => setHoverCell(null)}
-                >
+                <div className="analyticsUsageCalWrap">
                   {hoverCell ? (
                     <div
                       className="analyticsUsageCalPopover"
                       style={{
-                        left: Math.max(8, Math.min(hoverCell.x - 80, 760)),
-                        top: Math.max(0, hoverCell.y - 108),
+                        left:
+                          hoverCell.x + 215 > hoverCell.w
+                            ? Math.max(8, hoverCell.x - 204)
+                            : hoverCell.x + 18,
+                        top: Math.max(4, Math.min(hoverCell.y - 12, 56)),
                       }}
                     >
                       <strong>{formatFullDateZh(hoverCell.cell.date, zh)}</strong>
@@ -532,7 +535,10 @@ export function UsageMetricsPanel({
                           return <span key={idx}>{m ? m.label : ""}</span>;
                         })}
                       </div>
-                      <div className="analyticsUsageCalGrid">
+                      <div
+                        className="analyticsUsageCalGrid"
+                        onMouseLeave={() => setHoverCell(null)}
+                      >
                         {calendar.weeks.map((week, wIdx) => (
                           <div key={wIdx} className="analyticsUsageCalCol">
                             {week.map((cell) => {
@@ -559,6 +565,7 @@ export function UsageMetricsPanel({
                                       cell,
                                       x: cr.left - wr.left,
                                       y: cr.top - wr.top,
+                                      w: wr.width,
                                     });
                                   }}
                                   onClick={(e) => {
@@ -661,8 +668,11 @@ export function UsageMetricsPanel({
                               <div
                                 className="analyticsUsageCalPopover"
                                 style={{
-                                  left: Math.max(8, Math.min(hoverDayBar.x - 75, 760)),
-                                  top: Math.max(-16, hoverDayBar.y - 78),
+                                  left:
+                                    hoverDayBar.x + 215 > hoverDayBar.w
+                                      ? Math.max(8, hoverDayBar.x - 204)
+                                      : hoverDayBar.x + 14,
+                                  top: Math.max(4, Math.min(hoverDayBar.y - 10, 24)),
                                 }}
                               >
                                 <strong>{`${rangeLo} ${hoverDayBar.point.label}`}</strong>
@@ -717,6 +727,7 @@ export function UsageMetricsPanel({
                                         point: pt,
                                         x: cr.left - wr.left + cr.width / 2,
                                         y: cr.top - wr.top,
+                                        w: wr.width,
                                       });
                                     }}
                                   >
@@ -771,8 +782,11 @@ export function UsageMetricsPanel({
                   <div
                     className="analyticsUsageCalPopover"
                     style={{
-                      left: Math.max(8, Math.min(hoverBar.x - 85, 860)),
-                      top: Math.max(-12, hoverBar.y - 78),
+                      left:
+                        hoverBar.x + 215 > hoverBar.w
+                          ? Math.max(8, hoverBar.x - 204)
+                          : hoverBar.x + 14,
+                      top: Math.max(4, Math.min(hoverBar.y - 10, 36)),
                     }}
                   >
                     <strong>{hoverBar.point.label}</strong>
@@ -820,6 +834,7 @@ export function UsageMetricsPanel({
                             point: b,
                             x: cr.left - wr.left + cr.width / 2,
                             y: cr.top - wr.top,
+                            w: wr.width,
                           });
                         }}
                       >
