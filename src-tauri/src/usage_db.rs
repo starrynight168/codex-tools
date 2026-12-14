@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 
 use crate::token_usage::{
@@ -50,6 +50,7 @@ pub(crate) struct PersistedUsageSummary {
     pub(crate) hourly_today: Vec<CodexHourlyUsage>,
     pub(crate) hourly_last24h: Vec<CodexHourlyUsage>,
     pub(crate) event_log_count: usize,
+    pub(crate) cc_switch_sync_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -228,7 +229,7 @@ fn open_usage_db(path: &Path) -> Result<Connection, String> {
         fs::create_dir_all(parent)
             .map_err(|error| format!("无法创建用量数据库目录 {}: {error}", parent.display()))?;
     }
-    let conn = Connection::open(path)
+    let mut conn = Connection::open(path)
         .map_err(|error| format!("无法打开用量数据库 {}: {error}", path.display()))?;
     conn.execute_batch(
         "
@@ -304,6 +305,22 @@ fn open_usage_db(path: &Path) -> Result<Connection, String> {
     ] {
         let _ = conn.execute(alter_sql, []);
     }
+    let needs_migration: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM usage_sync_meta WHERE key = 'cc_switch_db_sig' AND value LIKE 'v10:%') AND NOT EXISTS(SELECT 1 FROM usage_sync_meta WHERE key = 'cc_archive_marker_migration_v11')",
+        [], |row| row.get(0),
+    ).map_err(|error| format!("读取历史迁移状态失败: {error}"))?;
+    if needs_migration {
+        let tx = conn.transaction().map_err(|error| format!("开启历史迁移失败: {error}"))?;
+        let cleared = tx.execute("DELETE FROM cc_archived_event_keys", [])
+            .map_err(|error| format!("恢复历史明细失败: {error}"))?;
+        if cleared > 0 {
+            tx.execute("INSERT OR REPLACE INTO usage_sync_meta VALUES ('cc_history_review_required', '1')", [])
+                .map_err(|error| format!("记录历史核对提示失败: {error}"))?;
+        }
+        tx.execute("INSERT OR REPLACE INTO usage_sync_meta VALUES ('cc_archive_marker_migration_v11', '1')", [])
+            .map_err(|error| format!("保存历史迁移状态失败: {error}"))?;
+        tx.commit().map_err(|error| format!("提交历史迁移失败: {error}"))?;
+    }
     Ok(conn)
 }
 
@@ -329,7 +346,7 @@ fn file_signature(path: &Path) -> Option<String> {
         })
         .unwrap_or((0, 0));
     Some(format!(
-        "v10:{}:{}:{}:{}",
+        "v11:{}:{}:{}:{}",
         meta.len(),
         mtime,
         wal_len,
@@ -599,13 +616,41 @@ fn import_cc_switch_db_if_needed(conn: &mut Connection, cc_db_path: &Path) -> Re
         }
     }
     {
-        let mut stmt = tx.prepare("SELECT event_key, timestamp, model FROM codex_usage_events WHERE source IN ('cc_switch', 'cc_archive') AND event_key NOT IN (SELECT event_key FROM current_cc_event_keys)")
+        let mut groups: HashMap<(String, String), (MetricsAcc, Vec<String>)> = HashMap::new();
+        let mut stmt = tx.prepare("SELECT event_key, timestamp, model, fresh_input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd FROM codex_usage_events WHERE source IN ('cc_switch', 'cc_archive') AND event_key NOT IN (SELECT event_key FROM current_cc_event_keys) AND event_key NOT IN (SELECT event_key FROM cc_archived_event_keys)")
             .map_err(|error| format!("查找已归档明细失败: {error}"))?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)))
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, u64>(3)?, row.get::<_, u64>(4)?, row.get::<_, u64>(5)?, row.get::<_, u64>(6)?, row.get::<_, f64>(7)?)))
             .map_err(|error| format!("读取已归档明细失败: {error}"))?;
         for row in rows {
-            let (key, timestamp, model) = row.map_err(|error| format!("解析已归档明细失败: {error}"))?;
-            if local_date_key(timestamp).is_some_and(|date| rollup_acc.contains_key(&(date, model))) {
+            let (key, timestamp, model, fresh, output, cache, creation, cost) = row.map_err(|error| format!("解析已归档明细失败: {error}"))?;
+            if let Some(date) = local_date_key(timestamp) {
+                if !rollup_acc.contains_key(&(date.clone(), model.clone())) { continue; }
+                let group = groups.entry((date, model)).or_default();
+                group.0.add_counts(1, fresh, output, cache, creation, cost);
+                group.1.push(key);
+            }
+        }
+        for ((date, model), (removed, keys)) in groups {
+            let Some(current) = rollup_acc.get(&(date.clone(), model.clone())) else { continue; };
+            let previous = tx.query_row("SELECT requests, fresh_input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd FROM codex_usage_daily_rollups WHERE date = ?1 AND model = ?2 AND source = 'cc_switch_rollup'", params![date, model], |row| {
+                let mut acc = MetricsAcc::default();
+                acc.add_counts(row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?);
+                Ok(acc)
+            }).optional().map_err(|error| format!("读取已有日汇总失败: {error}"))?.unwrap_or_default();
+            if current.requests.checked_sub(previous.requests) != Some(removed.requests)
+                || current.fresh_input.checked_sub(previous.fresh_input) != Some(removed.fresh_input)
+                || current.output.checked_sub(previous.output) != Some(removed.output)
+                || current.cache_read.checked_sub(previous.cache_read) != Some(removed.cache_read)
+                || current.cache_creation.checked_sub(previous.cache_creation) != Some(removed.cache_creation)
+                || (current.cost - previous.cost - removed.cost).abs() > 0.000001
+            {
+                if current.requests > previous.requests {
+                    tx.execute("INSERT OR REPLACE INTO usage_sync_meta VALUES ('cc_history_review_required', '1')", [])
+                        .map_err(|error| format!("记录历史核对提示失败: {error}"))?;
+                }
+                continue;
+            }
+            for key in keys {
                 tx.execute("INSERT OR IGNORE INTO cc_archived_event_keys VALUES (?1)", params![key])
                     .map_err(|error| format!("保存已归档明细失败: {error}"))?;
                 tx.execute("INSERT OR IGNORE INTO cc_archived_event_keys SELECT event_key FROM cc_event_aliases WHERE target_key = ?1", params![key])
@@ -613,7 +658,7 @@ fn import_cc_switch_db_if_needed(conn: &mut Connection, cc_db_path: &Path) -> Re
             }
         }
     }
-    tx.execute("DELETE FROM cc_event_aliases WHERE target_key NOT IN (SELECT event_key FROM current_cc_event_keys)", []).map_err(|error| format!("清理明细映射失败: {error}"))?;
+    tx.execute("DELETE FROM cc_event_aliases WHERE target_key NOT IN (SELECT event_key FROM current_cc_event_keys) AND target_key NOT IN (SELECT event_key FROM codex_usage_events)", []).map_err(|error| format!("清理明细映射失败: {error}"))?;
     for (key, target) in &aliases {
         tx.execute("INSERT OR REPLACE INTO cc_event_aliases VALUES (?1, ?2)", params![key, target])
             .map_err(|error| format!("保存明细映射失败: {error}"))?;
@@ -690,7 +735,10 @@ fn import_cc_switch_db_if_needed(conn: &mut Connection, cc_db_path: &Path) -> Re
                  ON CONFLICT(date, model, source) DO UPDATE SET
                    requests = excluded.requests, fresh_input_tokens = excluded.fresh_input_tokens,
                    output_tokens = excluded.output_tokens, cache_read_tokens = excluded.cache_read_tokens,
-                   cache_creation_tokens = excluded.cache_creation_tokens, cost_usd = excluded.cost_usd",
+                   cache_creation_tokens = excluded.cache_creation_tokens, cost_usd = excluded.cost_usd
+                 WHERE excluded.requests >= requests AND excluded.fresh_input_tokens >= fresh_input_tokens
+                   AND excluded.output_tokens >= output_tokens AND excluded.cache_read_tokens >= cache_read_tokens
+                   AND excluded.cache_creation_tokens >= cache_creation_tokens AND excluded.cost_usd >= cost_usd",
             )
             .map_err(|error| format!("准备写入日聚合失败: {error}"))?;
         for ((date, model), acc) in &rollup_acc {
@@ -1156,15 +1204,25 @@ pub(crate) fn sync_and_aggregate_codex_usage(
     now: i64,
 ) -> Result<PersistedUsageSummary, String> {
     let mut conn = open_usage_db(usage_db_path)?;
+    let mut warning = None;
     if let Some(cc_path) = cc_switch_db_path {
         if cc_path.exists() {
-            // 即使 cc-switch.db 读取失败，也不阻塞本地统计
-            let _ = import_cc_switch_db_if_needed(&mut conn, cc_path);
+            if let Err(error) = import_cc_switch_db_if_needed(&mut conn, cc_path) {
+                log::warn!("导入 cc-switch 用量失败: {error}");
+                warning = Some(format!("cc-switch 用量导入失败：{error}"));
+            }
         }
     }
     persist_local_events(&mut conn, local_events)?;
-
-    aggregate_usage_from_conn(&conn, now)
+    let mut summary = aggregate_usage_from_conn(&conn, now)?;
+    let review_required: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM usage_sync_meta WHERE key = 'cc_history_review_required')", [], |row| row.get(0))
+        .map_err(|error| format!("读取历史核对状态失败: {error}"))?;
+    if review_required {
+        let review = "部分历史请求可能与日汇总重复，请核对历史统计";
+        warning = Some(match warning { Some(w) => format!("{w}；{review}"), None => review.to_string() });
+    }
+    summary.cc_switch_sync_warning = warning;
+    Ok(summary)
 }
 
 fn aggregate_usage_from_conn(
@@ -1643,6 +1701,60 @@ mod tests {
         drop(conn);
         let summary = sync_and_aggregate_codex_usage(&usage_db, Some(&cc_db), &events, 1797200100).unwrap();
         assert_eq!(summary.ranges.all_time.requests, 14);
+
+        let cc = Connection::open(&cc_db).unwrap();
+        cc.execute("INSERT INTO usage_daily_rollups VALUES (?1, 'codex', 'other-model', 5, 50, 10, 0, 0, '0.03', 2)", params![date]).unwrap();
+        drop(cc);
+        let conn = open_usage_db(&usage_db).unwrap();
+        conn.execute("DELETE FROM usage_sync_meta WHERE key = 'cc_switch_db_sig'", []).unwrap();
+        drop(conn);
+        assert_eq!(sync_and_aggregate_codex_usage(&usage_db, Some(&cc_db), &events, 1797200100).unwrap().ranges.all_time.requests, 19);
+        let cc = Connection::open(&cc_db).unwrap();
+        cc.execute("DELETE FROM proxy_request_logs WHERE request_id = 'proxy-only'", []).unwrap();
+        drop(cc);
+        let conn = open_usage_db(&usage_db).unwrap();
+        conn.execute("DELETE FROM usage_sync_meta WHERE key = 'cc_switch_db_sig'", []).unwrap();
+        drop(conn);
+        let summary = sync_and_aggregate_codex_usage(&usage_db, Some(&cc_db), &events, 1797200100).unwrap();
+        assert_eq!(summary.ranges.all_time.requests, 19);
+        let conn = open_usage_db(&usage_db).unwrap();
+        let marked: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM cc_archived_event_keys WHERE event_key = 'cc-request:proxy-only')", [], |row| row.get(0)).unwrap();
+        assert!(!marked);
+        drop(conn);
+        let cc = Connection::open(&cc_db).unwrap();
+        cc.execute("UPDATE usage_daily_rollups SET request_count = 1, input_tokens = 10, output_tokens = 2, total_cost_usd = '0.01' WHERE model = 'other-model'", []).unwrap();
+        drop(cc);
+        let conn = open_usage_db(&usage_db).unwrap();
+        conn.execute("DELETE FROM usage_sync_meta WHERE key = 'cc_switch_db_sig'", []).unwrap();
+        drop(conn);
+        assert_eq!(sync_and_aggregate_codex_usage(&usage_db, Some(&cc_db), &events, 1797200100).unwrap().ranges.all_time.requests, 19);
+
+        let cc = Connection::open(&cc_db).unwrap();
+        cc.execute("UPDATE usage_daily_rollups SET request_count = 7, input_tokens = 70, output_tokens = 14, total_cost_usd = '0.04' WHERE model = 'other-model'", []).unwrap();
+        drop(cc);
+        let conn = open_usage_db(&usage_db).unwrap();
+        conn.execute("DELETE FROM usage_sync_meta WHERE key = 'cc_switch_db_sig'", []).unwrap();
+        drop(conn);
+        let summary = sync_and_aggregate_codex_usage(&usage_db, Some(&cc_db), &events, 1797200100).unwrap();
+        assert_eq!(summary.ranges.all_time.requests, 21);
+        assert!(summary.cc_switch_sync_warning.as_deref().unwrap().contains("核对"));
+
+        let invalid_cc = dir.join("invalid.db");
+        drop(Connection::open(&invalid_cc).unwrap());
+        let summary = sync_and_aggregate_codex_usage(&usage_db, Some(&invalid_cc), &events, 1797200100).unwrap();
+        assert_eq!(summary.ranges.all_time.requests, 21);
+        assert!(summary.cc_switch_sync_warning.as_deref().unwrap().contains("导入失败"));
+
+        let conn = open_usage_db(&usage_db).unwrap();
+        conn.execute("INSERT OR REPLACE INTO usage_sync_meta VALUES ('cc_switch_db_sig', 'v10:legacy')", []).unwrap();
+        conn.execute("INSERT OR IGNORE INTO cc_archived_event_keys VALUES ('cc-request:proxy-only')", []).unwrap();
+        drop(conn);
+        let summary = sync_and_aggregate_codex_usage(&usage_db, None, &events, 1797200100).unwrap();
+        assert!(summary.ranges.all_time.requests >= 21);
+        assert!(summary.cc_switch_sync_warning.as_deref().unwrap().contains("核对"));
+        let summary = sync_and_aggregate_codex_usage(&usage_db, Some(&cc_db), &events, 1797200100).unwrap();
+        assert!(summary.ranges.all_time.requests >= 21);
+        assert!(summary.cc_switch_sync_warning.as_deref().unwrap().contains("核对"));
 
         let _ = fs::remove_dir_all(dir);
     }

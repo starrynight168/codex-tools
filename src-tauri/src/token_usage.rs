@@ -96,6 +96,7 @@ pub(crate) struct CodexTokenUsageSnapshot {
     pub(crate) hourly_last24h: Vec<CodexHourlyUsage>,
     /// 明细表 `codex_usage_events` 的总条数（用于请求日志角标）。
     pub(crate) event_log_count: usize,
+    pub(crate) cc_switch_sync_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -396,6 +397,7 @@ pub(crate) fn collect_codex_token_usage_snapshot() -> Result<CodexTokenUsageSnap
                 snapshot.hourly_today = summary.hourly_today;
                 snapshot.hourly_last24h = summary.hourly_last24h;
                 snapshot.event_log_count = summary.event_log_count;
+                snapshot.cc_switch_sync_warning = summary.cc_switch_sync_warning;
             }
             Err(error) => {
                 log::warn!("同步本地用量数据库失败，回退到仅本次扫描结果: {error}");
@@ -730,6 +732,7 @@ fn build_codex_token_usage_snapshot_with_events(
         hourly_today: Vec::new(),
         hourly_last24h: Vec::new(),
         event_log_count: 0,
+        cc_switch_sync_warning: None,
     };
     let mut accounts: HashMap<String, CodexAccountTokenUsage> = HashMap::new();
 

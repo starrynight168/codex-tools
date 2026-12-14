@@ -172,6 +172,7 @@ export type CodexTokenUsageSnapshot = {
   hourlyLast24h?: CodexHourlyUsage[];
   /** 请求日志明细总条数。 */
   eventLogCount?: number;
+  ccSwitchSyncWarning?: string | null;
 };
 
 export type CodexBudgetAlert = "none" | "ok" | "warning" | "danger";

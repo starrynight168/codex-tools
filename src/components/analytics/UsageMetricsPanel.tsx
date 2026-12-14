@@ -463,6 +463,9 @@ export function UsageMetricsPanel({
       {error ? (
         <p className="analyticsNoResults analyticsUsageEmpty">{error}</p>
       ) : null}
+      {snapshot?.ccSwitchSyncWarning ? (
+        <p className="analyticsNoResults analyticsUsageEmpty" role="alert">{snapshot.ccSwitchSyncWarning}</p>
+      ) : null}
 
       {metrics ? (
         <>
