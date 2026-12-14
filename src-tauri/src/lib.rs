@@ -43,6 +43,7 @@ mod token_usage;
 mod tray;
 mod tray_visual;
 mod usage;
+mod usage_db;
 mod utils;
 mod window_state;
 #[cfg(target_os = "windows")]

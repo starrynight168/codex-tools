@@ -6,6 +6,7 @@ import type {
 import { formatTokenCount } from "../../utils/usage";
 
 type RangeKey = "today" | "last24h" | "last7d" | "last14d" | "last30d" | "all";
+type ChartMetric = "tokens" | "costUsd";
 
 const RANGES: { key: RangeKey; zh: string; en: string }[] = [
   { key: "today", zh: "今日", en: "Today" },
@@ -50,9 +51,21 @@ function formatPercent(rate: number): string {
   return `${(rate * 100).toFixed(1)}%`;
 }
 
+function formatReqCount(count: number, locale: string): string {
+  return new Intl.NumberFormat(locale).format(count);
+}
+
+type BarPoint = {
+  key: string;
+  label: string;
+  requests: number;
+  realTotalTokens: number;
+  totalCostUsd: number;
+};
+
 /**
- * 现代「分析」页中的用量区块：把本地 Codex 日志按 cc-switch 口径展示
- * （真实消耗 Tokens / 缓存命中率 / 估算费用 / 请求数 / 按模型）。
+ * 现代「分析」页统一的用量概览区块：
+ * 切换时间范围同步更新 4 项概览指标、柱状图（今日/24H 按小时，其余按天）以及按模型明细表。
  */
 export function UsageMetricsPanel({
   snapshot,
@@ -64,11 +77,66 @@ export function UsageMetricsPanel({
   locale: string;
 }) {
   const [rangeKey, setRangeKey] = useState<RangeKey>("last7d");
+  const [chartMetric, setChartMetric] = useState<ChartMetric>("tokens");
   const zh = (locale ?? "").toLowerCase().startsWith("zh");
   const t = (z: string, e: string) => (zh ? z : e);
 
   const metrics = pickMetrics(snapshot, rangeKey);
   const models = snapshot?.modelsByRange?.[rangeKey] ?? [];
+  const allTrend = snapshot?.dailyTrend ?? [];
+
+  let bars: BarPoint[] = [];
+  let chartTitle = "";
+  let chartSubtitle = "";
+
+  if (rangeKey === "today") {
+    bars = (snapshot?.hourlyToday ?? []).map((h) => ({
+      key: h.label,
+      label: h.label,
+      requests: h.requests,
+      realTotalTokens: h.realTotalTokens,
+      totalCostUsd: h.totalCostUsd,
+    }));
+    chartTitle = t("今日按小时分布", "Today by hour");
+    chartSubtitle = bars.length > 0 ? `${bars[0].label} ~ ${bars[bars.length - 1].label}` : "";
+  } else if (rangeKey === "last24h") {
+    bars = (snapshot?.hourlyLast24h ?? []).map((h, i) => ({
+      key: `${i}-${h.label}`,
+      label: h.label,
+      requests: h.requests,
+      realTotalTokens: h.realTotalTokens,
+      totalCostUsd: h.totalCostUsd,
+    }));
+    chartTitle = t("近 24 小时按小时分布", "Last 24H by hour");
+    chartSubtitle = bars.length > 0 ? `${bars[0].label} ~ ${bars[bars.length - 1].label}` : "";
+  } else {
+    const sliced =
+      rangeKey === "all"
+        ? allTrend
+        : allTrend.slice(
+            -(rangeKey === "last7d" ? 7 : rangeKey === "last14d" ? 14 : 30),
+          );
+    bars = sliced.map((d) => ({
+      key: d.date,
+      label: d.date,
+      requests: d.requests,
+      realTotalTokens: d.realTotalTokens,
+      totalCostUsd: d.totalCostUsd,
+    }));
+    chartTitle =
+      rangeKey === "all"
+        ? t(`每日趋势（全部 ${bars.length} 天）`, `Daily trend (all ${bars.length}d)`)
+        : t(`每日趋势（近 ${bars.length} 天）`, `Daily trend (last ${bars.length}d)`);
+    chartSubtitle =
+      bars.length > 0 ? `${bars[0].label} ~ ${bars[bars.length - 1].label}` : "";
+  }
+
+  const maxBarValue = Math.max(
+    ...bars.map((b) =>
+      chartMetric === "costUsd" ? b.totalCostUsd : b.realTotalTokens,
+    ),
+    chartMetric === "costUsd" ? 0.0001 : 1,
+  );
 
   const cards = metrics
     ? [
@@ -86,115 +154,158 @@ export function UsageMetricsPanel({
         },
         {
           label: t("请求数", "Requests"),
-          value: String(metrics.requests),
+          value: formatReqCount(metrics.requests, locale),
         },
       ]
     : [];
 
   return (
-    <section className="analyticsBlock analyticsBlockUsage">
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
-          flexWrap: "wrap",
-        }}
-      >
-        <h3 style={{ margin: 0 }}>
-          {t("用量统计（cc-switch 口径）", "Usage (cc-switch)")}
-        </h3>
-        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-          {RANGES.map((r) => (
+    <section
+      className="analyticsOverview analyticsUsagePanel"
+      aria-label={t("用量统计", "Usage metrics")}
+    >
+      <div className="analyticsChartToolbar analyticsUsageToolbar">
+        <div>
+          <h3>{t("用量概览", "Usage overview")}</h3>
+          {metrics ? (
+            <p className="analyticsUsageSub">
+              {t("新增输入", "Fresh input")}{" "}
+              {formatTokenCount(metrics.freshInputTokens, locale)} ·{" "}
+              {t("输出", "Output")}{" "}
+              {formatTokenCount(metrics.outputTokens, locale)} ·{" "}
+              {t("缓存命中", "Cache read")}{" "}
+              {formatTokenCount(metrics.cacheReadTokens, locale)}
+            </p>
+          ) : null}
+        </div>
+        <div className="analyticsChartControls">
+          <div className="modeGroup" role="group" aria-label={t("图表指标", "Chart metric")}>
             <button
-              key={r.key}
               type="button"
-              className={rangeKey === r.key ? "primary" : "ghost"}
-              onClick={() => setRangeKey(r.key)}
-              aria-pressed={rangeKey === r.key}
+              className={chartMetric === "tokens" ? "primary" : "ghost"}
+              aria-pressed={chartMetric === "tokens"}
+              onClick={() => setChartMetric("tokens")}
             >
-              {zh ? r.zh : r.en}
+              Token
             </button>
-          ))}
+            <button
+              type="button"
+              className={chartMetric === "costUsd" ? "primary" : "ghost"}
+              aria-pressed={chartMetric === "costUsd"}
+              onClick={() => setChartMetric("costUsd")}
+            >
+              {t("估算费用", "Est. cost")}
+            </button>
+          </div>
+          <div className="modeGroup" role="group" aria-label={t("时间范围", "Time range")}>
+            {RANGES.map((r) => (
+              <button
+                key={r.key}
+                type="button"
+                className={rangeKey === r.key ? "primary" : "ghost"}
+                onClick={() => setRangeKey(r.key)}
+                aria-pressed={rangeKey === r.key}
+              >
+                {zh ? r.zh : r.en}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
-      {error ? <p className="analyticsNoResults">{error}</p> : null}
+      {error ? (
+        <p className="analyticsNoResults analyticsUsageEmpty">{error}</p>
+      ) : null}
 
       {metrics ? (
         <>
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))",
-              gap: 12,
-              marginTop: 12,
-            }}
-          >
+          <div className="analyticsMetrics analyticsUsageMetrics">
             {cards.map((c) => (
-              <div
-                key={c.label}
-                style={{
-                  border: "1px solid rgba(127,127,127,0.25)",
-                  borderRadius: 8,
-                  padding: "10px 12px",
-                }}
-              >
-                <div style={{ fontSize: 12, opacity: 0.7 }}>{c.label}</div>
-                <div style={{ fontSize: 20, fontWeight: 600 }}>{c.value}</div>
+              <div key={c.label} className="analyticsMetric analyticsMetricStatic">
+                <span>{c.label}</span>
+                <strong>{c.value}</strong>
               </div>
             ))}
           </div>
-          <div
-            style={{
-              display: "flex",
-              gap: 16,
-              flexWrap: "wrap",
-              marginTop: 8,
-              fontSize: 12,
-              opacity: 0.8,
-            }}
-          >
-            <span>
-              {t("新增输入", "Fresh input")}:{" "}
-              {formatTokenCount(metrics.freshInputTokens, locale)}
-            </span>
-            <span>
-              {t("输出", "Output")}: {formatTokenCount(metrics.outputTokens, locale)}
-            </span>
-            <span>
-              {t("缓存命中", "Cache read")}:{" "}
-              {formatTokenCount(metrics.cacheReadTokens, locale)}
-            </span>
-          </div>
-          {models.length > 0 ? (
-            <table style={{ marginTop: 12, width: "100%", fontSize: 12 }}>
-              <thead>
-                <tr style={{ textAlign: "left", opacity: 0.7 }}>
-                  <th>{t("模型", "Model")}</th>
-                  <th>{t("请求数", "Req")}</th>
-                  <th>{t("真实消耗", "Real tokens")}</th>
-                  <th>{t("命中率", "Hit")}</th>
-                  <th>{t("费用", "Cost")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {models.map((m) => (
-                  <tr key={m.model}>
-                    <td>{m.model}</td>
-                    <td>{m.requests}</td>
-                    <td>{formatTokenCount(m.realTotalTokens, locale)}</td>
-                    <td>{formatPercent(m.cacheHitRate)}</td>
-                    <td>{formatCost(m.totalCostUsd)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+
+          {bars.length > 0 ? (
+            <div className="analyticsUsageTrend">
+              <div className="analyticsUsageTrendHead">
+                <span>{chartTitle}</span>
+                <small>{chartSubtitle}</small>
+              </div>
+              <div
+                className="analyticsUsageTrendBars"
+                role="img"
+                aria-label={chartTitle}
+              >
+                {bars.map((b) => {
+                  const val =
+                    chartMetric === "costUsd" ? b.totalCostUsd : b.realTotalTokens;
+                  const pct = val > 0 ? Math.max(4, Math.round((val / maxBarValue) * 100)) : 0;
+                  const tip = `${b.label} · ${formatReqCount(b.requests, locale)} ${t("次", "req")} · ${formatTokenCount(b.realTotalTokens, locale)} · ${formatCost(b.totalCostUsd)}`;
+                  return (
+                    <div
+                      key={b.key}
+                      className="analyticsUsageTrendCol"
+                      title={tip}
+                    >
+                      {pct > 0 ? <i style={{ height: `${pct}%` }} /> : null}
+                    </div>
+                  );
+                })}
+              </div>
+              {rangeKey === "today" || rangeKey === "last24h" ? (
+                <div className="analyticsUsageTrendAxis">
+                  <span>{bars[0]?.label}</span>
+                  <span>{bars[Math.floor(bars.length / 4)]?.label}</span>
+                  <span>{bars[Math.floor(bars.length / 2)]?.label}</span>
+                  <span>{bars[Math.floor((bars.length * 3) / 4)]?.label}</span>
+                  <span>{bars[bars.length - 1]?.label}</span>
+                </div>
+              ) : null}
+            </div>
           ) : null}
+
+          {models.length > 0 ? (
+            <div className="analyticsTableWrap analyticsUsageTableWrap">
+              <table className="analyticsTable analyticsUsageTable">
+                <thead>
+                  <tr>
+                    <th>{t("模型", "Model")}</th>
+                    <th className="num">{t("请求数", "Requests")}</th>
+                    <th className="num">{t("真实消耗", "Real tokens")}</th>
+                    <th className="num">{t("命中率", "Cache hit")}</th>
+                    <th className="num">{t("估算费用", "Est. cost")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {models.map((m) => (
+                    <tr key={m.model}>
+                      <td>
+                        <strong>{m.model}</strong>
+                      </td>
+                      <td className="num">
+                        {formatReqCount(m.requests, locale)}
+                      </td>
+                      <td className="num">
+                        {formatTokenCount(m.realTotalTokens, locale)}
+                      </td>
+                      <td className="num">{formatPercent(m.cacheHitRate)}</td>
+                      <td className="num">{formatCost(m.totalCostUsd)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p className="analyticsNoResults analyticsUsageEmpty">
+              {t("该时间范围暂无请求", "No requests in this range")}
+            </p>
+          )}
         </>
       ) : !error ? (
-        <p className="analyticsNoResults">
+        <p className="analyticsNoResults analyticsUsageEmpty">
           {t("暂无本地 Token 用量", "No local token usage yet")}
         </p>
       ) : null}

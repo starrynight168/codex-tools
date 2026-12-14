@@ -38,7 +38,7 @@ use account_usage::{
 };
 
 use pricing::estimate_token_cost_usd;
-use pricing::round_cost;
+pub(crate) use pricing::round_cost;
 use pricing::PRICING_SOURCE;
 
 const DAY_SECONDS: i64 = 24 * 60 * 60;
@@ -90,6 +90,19 @@ pub(crate) struct CodexTokenUsageSnapshot {
     pub(crate) models_by_range: BTreeMap<String, Vec<CodexModelUsage>>,
     /// 按本地日期聚合的每日趋势。
     pub(crate) daily_trend: Vec<CodexDailyUsage>,
+    /// 今日按小时聚合（00:00..23:00）。
+    pub(crate) hourly_today: Vec<CodexHourlyUsage>,
+    /// 最近 24 小时按滚动小时聚合（共 24 桶）。
+    pub(crate) hourly_last24h: Vec<CodexHourlyUsage>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodexHourlyUsage {
+    pub(crate) label: String,
+    pub(crate) requests: usize,
+    pub(crate) real_total_tokens: u64,
+    pub(crate) total_cost_usd: f64,
 }
 
 /// 单个时间窗口的用量指标，字段口径与 cc-switch 用量面板一致：
@@ -344,31 +357,66 @@ pub(crate) fn collect_codex_token_usage_snapshot() -> Result<CodexTokenUsageSnap
         codex_dir.join("sessions"),
         codex_dir.join("archived_sessions"),
     ];
-    let mut cache = TOKEN_USAGE_CACHE
-        .get_or_init(|| Mutex::new(TokenUsageCache::default()))
-        .lock()
-        .unwrap_or_else(|poisoned| {
-            log::warn!("Token 用量缓存锁异常，继续使用恢复后的缓存");
-            poisoned.into_inner()
-        });
-    Ok(scan_codex_token_usage_roots_with_cache(
-        &roots,
-        now_unix_seconds(),
-        &mut cache,
-    ))
+    let now = now_unix_seconds();
+    let (mut snapshot, local_events) = {
+        let mut cache = TOKEN_USAGE_CACHE
+            .get_or_init(|| Mutex::new(TokenUsageCache::default()))
+            .lock()
+            .unwrap_or_else(|poisoned| {
+                log::warn!("Token 用量缓存锁异常，继续使用恢复后的缓存");
+                poisoned.into_inner()
+            });
+        scan_codex_token_usage_roots_with_cache_and_events(&roots, now, &mut cache)
+    };
+
+    if let Ok(usage_db_path) = crate::usage_db::default_usage_db_path() {
+        let cc_db_path = crate::usage_db::default_cc_switch_db_path();
+        match crate::usage_db::sync_and_aggregate_codex_usage(
+            &usage_db_path,
+            cc_db_path.as_deref(),
+            &local_events,
+            now,
+        ) {
+            Ok(summary) => {
+                snapshot.last_24h = summary.last_24h;
+                snapshot.last_3d = summary.last_3d;
+                snapshot.last_7d = summary.last_7d;
+                snapshot.last_30d = summary.last_30d;
+                snapshot.ranges = summary.ranges;
+                snapshot.models_by_range = summary.models_by_range;
+                snapshot.daily_trend = summary.daily_trend;
+                snapshot.hourly_today = summary.hourly_today;
+                snapshot.hourly_last24h = summary.hourly_last24h;
+            }
+            Err(error) => {
+                log::warn!("同步本地用量数据库失败，回退到仅本次扫描结果: {error}");
+            }
+        }
+    }
+
+    Ok(snapshot)
 }
 
 #[cfg(test)]
 fn scan_codex_token_usage_roots(roots: &[PathBuf], now: i64) -> CodexTokenUsageSnapshot {
     let mut cache = TokenUsageCache::default();
-    scan_codex_token_usage_roots_with_cache(roots, now, &mut cache)
+    scan_codex_token_usage_roots_with_cache_and_events(roots, now, &mut cache).0
 }
 
+#[cfg(test)]
 fn scan_codex_token_usage_roots_with_cache(
     roots: &[PathBuf],
     now: i64,
     cache: &mut TokenUsageCache,
 ) -> CodexTokenUsageSnapshot {
+    scan_codex_token_usage_roots_with_cache_and_events(roots, now, cache).0
+}
+
+fn scan_codex_token_usage_roots_with_cache_and_events(
+    roots: &[PathBuf],
+    now: i64,
+    cache: &mut TokenUsageCache,
+) -> (CodexTokenUsageSnapshot, Vec<crate::usage_db::UsageEventInput>) {
     let mut file_paths = Vec::new();
     let mut failed_path_count = 0;
     for root in roots {
@@ -430,7 +478,7 @@ fn scan_codex_token_usage_roots_with_cache(
         .filter_map(|(path, _)| cache.files.get(path).map(|cached| &cached.parsed))
         .collect();
 
-    build_codex_token_usage_snapshot(&parsed_files, now, source_path_count, failed_path_count)
+    build_codex_token_usage_snapshot_with_events(&parsed_files, now, source_path_count, failed_path_count)
 }
 
 /// 解析 Codex 会话主目录：优先 `CODEX_HOME`，否则回落 `~/.codex`（与 cc-switch 一致）。
@@ -466,7 +514,7 @@ fn extract_model_from_value(root: &Value) -> Option<String> {
 }
 
 /// 与 cc-switch 一致的模型名归一化：小写、去 `provider/` 前缀、去日期/版本后缀。
-fn normalize_codex_model(raw: &str) -> String {
+pub(crate) fn normalize_codex_model(raw: &str) -> String {
     let mut name = raw.to_lowercase();
     if let Some(pos) = name.rfind('/') {
         name = name[pos + 1..].to_string();
@@ -498,7 +546,7 @@ fn normalize_codex_model(raw: &str) -> String {
 }
 
 /// 本地时区当天 0 点的时间戳（秒）。
-fn local_midnight_epoch(now: i64) -> i64 {
+pub(crate) fn local_midnight_epoch(now: i64) -> i64 {
     use chrono::{Local, TimeZone};
     if let Some(dt) = Local.timestamp_opt(now, 0).single() {
         if let Some(start) = dt.date_naive().and_hms_opt(0, 0, 0) {
@@ -511,7 +559,7 @@ fn local_midnight_epoch(now: i64) -> i64 {
 }
 
 /// 时间戳对应的本地日期字符串（YYYY-MM-DD）。
-fn local_date_key(ts: i64) -> Option<String> {
+pub(crate) fn local_date_key(ts: i64) -> Option<String> {
     use chrono::{Local, TimeZone};
     Local
         .timestamp_opt(ts, 0)
@@ -590,12 +638,13 @@ impl MetricsAcc {
     }
 }
 
-fn build_codex_token_usage_snapshot(
+fn build_codex_token_usage_snapshot_with_events(
     files: &[&ParsedTokenSessionFile],
     now: i64,
     source_path_count: usize,
     failed_path_count: usize,
-) -> CodexTokenUsageSnapshot {
+) -> (CodexTokenUsageSnapshot, Vec<crate::usage_db::UsageEventInput>) {
+    let mut local_events: Vec<crate::usage_db::UsageEventInput> = Vec::new();
     const RANGE_KEYS: [&str; 6] = ["today", "last24h", "last7d", "last14d", "last30d", "all"];
     let today_start = local_midnight_epoch(now);
     let range_starts: [Option<i64>; 6] = [
@@ -626,6 +675,8 @@ fn build_codex_token_usage_snapshot(
         ranges: CodexUsageRanges::default(),
         models_by_range: BTreeMap::new(),
         daily_trend: Vec::new(),
+        hourly_today: Vec::new(),
+        hourly_last24h: Vec::new(),
     };
     let mut accounts: HashMap<String, CodexAccountTokenUsage> = HashMap::new();
 
@@ -693,6 +744,16 @@ fn build_codex_token_usage_snapshot(
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| "unknown".to_string());
             let cost = estimate_token_cost_usd(&model, event.timestamp, &event.total);
+            local_events.push(crate::usage_db::UsageEventInput {
+                session_id: session.session_id.clone(),
+                timestamp: event.timestamp,
+                model: model.clone(),
+                fresh_input_tokens: fresh_input,
+                output_tokens: output,
+                cache_read_tokens: cache_read,
+                cache_creation_tokens: cache_creation,
+                cost_usd: cost,
+            });
 
             for (i, start) in range_starts.iter().enumerate() {
                 if let Some(start) = start {
@@ -761,7 +822,7 @@ fn build_codex_token_usage_snapshot(
         .collect();
 
     snapshot.accounts = finish_accounts(accounts);
-    snapshot
+    (snapshot, local_events)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1029,25 +1090,52 @@ pub(crate) fn collect_codex_cost_analytics_snapshot_with_progress<F>(
 where
     F: FnMut(CodexCostAnalyticsProgress),
 {
-    let codex_dir = app_paths::codex_dir()?;
+    let codex_dir = codex_home_dir()?;
     let roots = [
         codex_dir.join("sessions"),
         codex_dir.join("archived_sessions"),
     ];
-    let mut cache = COST_ANALYTICS_CACHE
-        .get_or_init(|| Mutex::new(CostAnalyticsCache::default()))
-        .lock()
-        .unwrap_or_else(|poisoned| {
-            log::warn!("成本分析缓存锁异常，继续使用恢复后的缓存");
-            poisoned.into_inner()
-        });
-    Ok(scan_codex_cost_analytics_roots_with_cache(
-        &roots,
-        now_unix_seconds(),
-        weekly_budget_usd,
-        &mut cache,
-        on_progress,
-    ))
+    let now = now_unix_seconds();
+    let mut snapshot = {
+        let mut cache = COST_ANALYTICS_CACHE
+            .get_or_init(|| Mutex::new(CostAnalyticsCache::default()))
+            .lock()
+            .unwrap_or_else(|poisoned| {
+                log::warn!("成本分析缓存锁异常，继续使用恢复后的缓存");
+                poisoned.into_inner()
+            });
+        scan_codex_cost_analytics_roots_with_cache(
+            &roots,
+            now,
+            weekly_budget_usd,
+            &mut cache,
+            on_progress,
+        )
+    };
+
+    if let Ok(usage_db_path) = crate::usage_db::default_usage_db_path() {
+        if usage_db_path.exists() {
+            if let Ok(summary) = crate::usage_db::query_persisted_usage_summary(&usage_db_path, now)
+            {
+                let all_m = summary.ranges.all_time;
+                if all_m.requests > snapshot.event_count {
+                    snapshot.event_count = all_m.requests;
+                    snapshot.total = CodexTokenTotals {
+                        input_tokens: all_m.fresh_input_tokens.saturating_add(all_m.cache_read_tokens),
+                        cached_input_tokens: all_m.cache_read_tokens,
+                        output_tokens: all_m.output_tokens,
+                        reasoning_output_tokens: 0,
+                        total_tokens: all_m.real_total_tokens,
+                    };
+                    snapshot.total_cost_usd = all_m.total_cost_usd;
+                    snapshot.last_7d = summary.last_7d;
+                    snapshot.last_7d_cost_usd = summary.ranges.last7d.total_cost_usd;
+                }
+            }
+        }
+    }
+
+    Ok(snapshot)
 }
 
 #[cfg(test)]
@@ -2981,7 +3069,7 @@ fn collect_jsonl_files(path: &Path, files: &mut Vec<PathBuf>, failed_path_count:
 }
 
 impl CodexTokenTotals {
-    fn add(&mut self, other: &CodexTokenTotals) {
+    pub(crate) fn add(&mut self, other: &CodexTokenTotals) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.cached_input_tokens = self
             .cached_input_tokens

@@ -19,7 +19,7 @@ struct PricingRate {
     output_per_million: f64,
 }
 
-pub(super) fn round_cost(value: f64) -> f64 {
+pub(crate) fn round_cost(value: f64) -> f64 {
     (value * 1_000_000.0).round() / 1_000_000.0
 }
 
@@ -38,8 +38,38 @@ pub(super) fn estimate_token_cost_usd(
     round_cost(cost)
 }
 
+fn matches_model_prefix(normalized: &str, prefixes: &[&str]) -> bool {
+    prefixes
+        .iter()
+        .any(|prefix| normalized == *prefix || normalized.starts_with(&format!("{prefix}-")))
+}
+
 fn pricing_rate_for_model_at(model: &str, event_timestamp: i64) -> PricingRate {
     let normalized = model.to_ascii_lowercase();
+    if matches_model_prefix(
+        &normalized,
+        &[
+            "gpt-6.3-astra",
+            "gpt6.3-astra",
+            "gpt-6-3-astra",
+            "gpt-6.2-astra",
+            "gpt6.2-astra",
+            "gpt-6-2-astra",
+        ],
+    ) {
+        return PricingRate {
+            input_per_million: 8.0,
+            cached_input_per_million: 0.4,
+            output_per_million: 40.0,
+        };
+    }
+    if matches_model_prefix(&normalized, &["gpt-6.2-sol", "gpt6.2-sol", "gpt-6-2-sol"]) {
+        return PricingRate {
+            input_per_million: 2.0,
+            cached_input_per_million: 0.1,
+            output_per_million: 10.0,
+        };
+    }
     // Match Terra before the legacy gpt-6.1 alias for Sol.
     // https://developers.openai.com/api/docs/models/gpt-6.1-terra
     if ["gpt-6.1-terra", "gpt6.1-terra", "gpt-6-1-terra"]

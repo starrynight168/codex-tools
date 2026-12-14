@@ -8,7 +8,6 @@ import { ClassicProjectRows } from "./classic/ClassicProjectRows";
 import { useMemo, useState } from "react";
 import { useI18n } from "../i18n/I18nProvider";
 import { getPageLayoutCopy } from "../i18n/pageLayoutCopy";
-import { AnalyticsOverview } from "./analytics/AnalyticsOverview";
 import { SectionTabs } from "./ui/SectionTabs";
 import { AnalyticsBudget } from "./analytics/AnalyticsBudget";
 import { UsageMetricsPanel } from "./analytics/UsageMetricsPanel";
@@ -176,7 +175,6 @@ export function AnalyticsPanel({
             ) : null}
           </div>
         ) : null}
-        <AnalyticsOverview analytics={analytics} text={text} locale={locale} />
         <UsageMetricsPanel
           snapshot={tokenUsage ?? null}
           error={tokenUsageError ?? null}

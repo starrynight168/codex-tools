@@ -99,6 +99,13 @@ export type CodexDailyUsage = {
   totalCostUsd: number;
 };
 
+export type CodexHourlyUsage = {
+  label: string;
+  requests: number;
+  realTotalTokens: number;
+  totalCostUsd: number;
+};
+
 export type CodexTokenUsageSnapshot = {
   updatedAt: number;
   sourcePathCount: number;
@@ -119,6 +126,10 @@ export type CodexTokenUsageSnapshot = {
   modelsByRange?: Record<string, CodexModelUsage[]>;
   /** 按本地日期聚合的每日趋势。 */
   dailyTrend?: CodexDailyUsage[];
+  /** 今日按小时聚合。 */
+  hourlyToday?: CodexHourlyUsage[];
+  /** 最近 24 小时按滚动小时聚合。 */
+  hourlyLast24h?: CodexHourlyUsage[];
 };
 
 export type CodexBudgetAlert = "none" | "ok" | "warning" | "danger";

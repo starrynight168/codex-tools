@@ -67,3 +67,25 @@
  .analyticsChartToolbar { flex-wrap: wrap; }
  .analyticsChartControls { width: 100%; justify-content: space-between; }
 }
+
+.higApp .analyticsUsageToolbar { padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+.higApp .analyticsUsageSub { font-variant-numeric: tabular-nums; }
+.higApp .analyticsUsageMetrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.higApp .analyticsUsageMetrics .analyticsMetricStatic { grid-column: auto; flex-direction: column; align-items: flex-start; }
+.higApp .analyticsUsageTableWrap { padding: 0; }
+.higApp .analyticsUsageTable { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+.higApp .analyticsUsageTable th { text-align: left; }
+.higApp .analyticsUsageTable th.num,
+.higApp .analyticsUsageTable td.num { text-align: right; }
+.higApp .analyticsUsageTable tbody tr:last-child td { border-bottom: 0; }
+.higApp .analyticsUsageEmpty { margin: 0; padding: 20px 24px; }
+.higApp .analyticsUsageTrend { padding: 16px 24px; border-bottom: 1px solid var(--line); }
+.higApp .analyticsUsageTrendHead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; font-size: 12px; color: var(--subtle); font-variant-numeric: tabular-nums; }
+.higApp .analyticsUsageTrendBars { display: flex; align-items: flex-end; gap: 3px; height: 112px; overflow-x: auto; }
+.higApp .analyticsUsageTrendCol { flex: 1; min-width: 2px; height: 100%; display: flex; align-items: flex-end; }
+.higApp .analyticsUsageTrendCol i { display: block; width: 100%; border-radius: 3px 3px 0 0; background: #139bb2; transition: opacity 0.15s ease; }
+.higApp .analyticsUsageTrendCol:hover i { background: #087b93; }
+.higApp .analyticsUsageTrendAxis { display: flex; justify-content: space-between; margin-top: 6px; font-size: 11px; color: var(--subtle); font-variant-numeric: tabular-nums; }
+@media (max-width: 780px) {
+  .higApp .analyticsUsageMetrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
