@@ -81,11 +81,65 @@
 .higApp .analyticsUsageEmpty { margin: 0; padding: 20px 24px; }
 .higApp .analyticsUsageTrend { padding: 16px 24px; border-bottom: 1px solid var(--line); }
 .higApp .analyticsUsageTrendHead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; font-size: 12px; color: var(--subtle); font-variant-numeric: tabular-nums; }
-.higApp .analyticsUsageTrendBars { display: flex; align-items: flex-end; gap: 3px; height: 112px; overflow-x: auto; }
-.higApp .analyticsUsageTrendCol { flex: 1; min-width: 2px; height: 100%; display: flex; align-items: flex-end; }
-.higApp .analyticsUsageTrendCol i { display: block; width: 100%; border-radius: 3px 3px 0 0; background: #139bb2; transition: opacity 0.15s ease; }
-.higApp .analyticsUsageTrendCol:hover i { background: #087b93; }
+.higApp .analyticsUsageTrendBars { display: flex; align-items: flex-end; gap: 4px; height: 132px; overflow-x: auto; }
+.higApp .analyticsUsageTrendCol { flex: 1; min-width: 6px; height: 100%; display: flex; align-items: flex-end; border-radius: 4px 4px 0 0; transition: background 0.12s ease; }
+.higApp .analyticsUsageTrendCol.is-hovered { background: rgba(127, 127, 127, 0.08); }
+.higApp .analyticsUsageTrendCol i { display: block; width: 100%; border-radius: 3px 3px 0 0; background: #139bb2; }
+.higApp .analyticsUsageTrendCol.is-hovered i { background: #087b93; }
+.higApp .analyticsUsageBarWrap { position: relative; }
+.higApp .analyticsUsageDot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; background: #139bb2; margin-right: 4px; vertical-align: middle; }
 .higApp .analyticsUsageTrendAxis { display: flex; justify-content: space-between; margin-top: 6px; font-size: 11px; color: var(--subtle); font-variant-numeric: tabular-nums; }
+.higApp .analyticsUsageCalendar { padding: 16px 24px; border-bottom: 1px solid var(--line); }
+.higApp .analyticsUsageCalBody { display: flex; align-items: flex-end; gap: 8px; }
+.higApp .analyticsUsageCalWeekdays { display: flex; flex-direction: column; justify-content: space-between; height: 122px; font-size: 11px; color: var(--subtle); padding: 1px 0; flex: none; }
+.higApp .analyticsUsageCalFooter { display: flex; justify-content: flex-end; margin-top: 8px; }
+.higApp .analyticsUsageCalLegend { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--subtle); }
+.higApp .analyticsUsageCalLegend i,
+:root .higApp.classicApp .analyticsUsageCalCell { display: inline-block; width: 14px; height: 14px; min-width: 14px; min-height: 14px; padding: 0; border: 0; border-radius: 3px; box-shadow: none; }
+:root .higApp.classicApp .analyticsUsageCalCell { cursor: pointer; }
+:root .higApp.classicApp .analyticsUsageCalCell.is-selected { outline: 1.5px solid var(--ink); outline-offset: 1px; }
+.higApp .analyticsUsageCalScroll { overflow-x: auto; padding-bottom: 4px; flex: 1; }
+.higApp .analyticsUsageCalMonths { display: flex; gap: 4px; margin-bottom: 5px; font-size: 11px; color: var(--subtle); }
+.higApp .analyticsUsageCalMonths span { width: 14px; flex: none; white-space: nowrap; overflow: visible; }
+.higApp .analyticsUsageCalGrid { display: flex; gap: 4px; }
+.higApp .analyticsUsageCalCol { display: flex; flex-direction: column; gap: 4px; }
+:root .higApp.classicApp .lvl-0, .higApp .lvl-0 { background: var(--bg-2); }
+:root .higApp.classicApp .lvl-1, .higApp .lvl-1 { background: rgba(19, 155, 178, 0.25); }
+:root .higApp.classicApp .lvl-2, .higApp .lvl-2 { background: rgba(19, 155, 178, 0.5); }
+:root .higApp.classicApp .lvl-3, .higApp .lvl-3 { background: rgba(19, 155, 178, 0.75); }
+:root .higApp.classicApp .lvl-4, .higApp .lvl-4 { background: #139bb2; }
+.higApp .analyticsUsageCalSummary { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; margin-top: 4px; }
+.higApp .analyticsUsageCalSummary strong { font-size: 14px; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+.higApp .analyticsUsageCalSummary span { font-size: 13px; color: var(--subtle); font-variant-numeric: tabular-nums; }
+.higApp .analyticsUsageRollupNote { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-radius: 8px; background: var(--card); border: 1px solid var(--line); font-size: 12.5px; color: var(--subtle); }
+.higApp .analyticsUsageRollupNote strong { display: block; color: var(--ink); font-size: 13px; margin-bottom: 2px; }
+.higApp .analyticsUsageLogsPager { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 12px; font-size: 12px; color: var(--subtle); font-variant-numeric: tabular-nums; }
+.higApp .analyticsUsageJumpInput { width: 58px; min-height: 28px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); font-size: 12px; text-align: center; }
+.higApp .analyticsUsageFilterBadge { display: inline-flex; align-items: center; gap: 6px; margin-left: 10px; padding: 2px 8px; border-radius: 999px; background: var(--bg-2); font-size: 11px; font-weight: 500; color: var(--ink); }
+.higApp .analyticsUsageFilterBadge button { border: 0; background: transparent; padding: 0; min-height: auto; color: var(--subtle); cursor: pointer; font-size: 13px; line-height: 1; }
+.higApp .analyticsUsageCalWrap { position: relative; }
+.higApp .analyticsUsageCalPopover { position: absolute; z-index: 20; min-width: 190px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14); pointer-events: none; font-size: 12px; font-variant-numeric: tabular-nums; }
+.higApp .analyticsUsageCalPopover strong { display: block; margin-bottom: 6px; color: var(--ink); font-size: 12.5px; }
+.higApp .analyticsUsageCalPopover div { display: flex; justify-content: space-between; gap: 16px; line-height: 1.65; }
+.higApp .analyticsUsageCalPopover span { color: var(--subtle); }
+.higApp .analyticsUsageCalPopover b { color: var(--ink); font-weight: 600; }
+.higApp .analyticsUsageDayDetail { margin-top: 14px; padding: 14px 16px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg-1); }
+.higApp .analyticsUsageDayDetailHead { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.higApp .analyticsUsageDayStats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; padding: 10px 12px; border-radius: 8px; background: var(--card); border: 1px solid var(--line); margin-bottom: 12px; }
+.higApp .analyticsUsageDayStats span { display: block; font-size: 11px; color: var(--subtle); margin-bottom: 2px; }
+.higApp .analyticsUsageDayStats strong { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.higApp .analyticsUsageLogRow { cursor: pointer; }
+.higApp .analyticsUsageModalBackdrop { position: fixed; inset: 0; z-index: 60; background: rgba(0, 0, 0, 0.35); display: flex; align-items: center; justify-content: center; padding: 20px; }
+.higApp .analyticsUsageModal { width: min(520px, 100%); max-height: 85vh; overflow: auto; border-radius: 12px; border: 1px solid var(--line); background: var(--card); padding: 18px 20px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.22); }
+.higApp .analyticsUsageModalHead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+.higApp .analyticsUsageModalHead h4 { margin: 0; font-size: 15px; font-weight: 600; }
+.higApp .analyticsUsageModalSection { margin-bottom: 14px; }
+.higApp .analyticsUsageModalSection h5 { margin: 0 0 8px; font-size: 12.5px; font-weight: 600; color: var(--ink); }
+.higApp .analyticsUsageDetailBox { border: 1px solid var(--line); border-radius: 8px; background: var(--bg-1); padding: 6px 12px; }
+.higApp .analyticsUsageDetailBox > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--line); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.higApp .analyticsUsageDetailBox > div:last-child { border-bottom: 0; }
+.higApp .analyticsUsageDetailBox span { color: var(--subtle); }
+.higApp .analyticsUsageDetailBox b { color: var(--ink); font-weight: 600; }
 @media (max-width: 780px) {
   .higApp .analyticsUsageMetrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

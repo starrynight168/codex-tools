@@ -1,20 +1,12 @@
-import { Presence } from "./ui/Presence";
-import { SearchField } from "./ui/SearchField";
-import { UtilityDialog } from "./workspace/UtilityDialog";
-import { uiCopy } from "../i18n/uiCopy";
+import { useState } from "react";
 import { PageFrame } from "./ui/PageFrame";
 import { ClassicAnalyticsHeader } from "./classic/ClassicAnalyticsHeader";
-import { ClassicProjectRows } from "./classic/ClassicProjectRows";
-import { useMemo, useState } from "react";
 import { useI18n } from "../i18n/I18nProvider";
-import { getPageLayoutCopy } from "../i18n/pageLayoutCopy";
 import { SectionTabs } from "./ui/SectionTabs";
-import { AnalyticsBudget } from "./analytics/AnalyticsBudget";
-import { UsageMetricsPanel } from "./analytics/UsageMetricsPanel";
-import { UsageHeatmap } from "./analytics/UsageHeatmap";
-import { SessionTable } from "./analytics/SessionTable";
-import { TopPrompts } from "./analytics/TopPrompts";
-import { useSessionActions } from "./analytics/useSessionActions";
+import { UsageMetricsPanel, type DateRangeFilter } from "./analytics/UsageMetricsPanel";
+import { RequestLogsTable } from "./analytics/RequestLogsTable";
+import { ModelBreakdownTable } from "./analytics/ModelBreakdownTable";
+import type { CodexModelUsage } from "../types/app";
 import {
   formatDateTime,
   formatNumber,
@@ -28,118 +20,21 @@ export function AnalyticsPanel({
   loading,
   exporting,
   progress,
-  weeklyBudgetUsd,
-  savingSettings,
   tokenUsage,
   tokenUsageError,
   onExport,
   onRefresh,
-  onDeleteSession,
-  onUpdateWeeklyBudget,
 }: AnalyticsPanelProps) {
   const { copy, locale } = useI18n();
   const text = copy.analytics;
-  const layout = getPageLayoutCopy(locale);
-  const [sessionQuery, setSessionQuery] = useState("");
-  const sessionActions = useSessionActions(onDeleteSession);
-  const sessions = useMemo(() => {
-    const search = sessionQuery.trim().toLocaleLowerCase();
-    return (analytics?.sessions ?? []).filter(
-      (session) =>
-        !search ||
-        [
-          session.sessionId,
-          session.parentSessionId,
-          session.projectName,
-          session.projectPath,
-          session.model,
-        ]
-          .filter(Boolean)
-          .join(" ")
-          .toLocaleLowerCase()
-          .includes(search),
-    );
-  }, [analytics?.sessions, sessionQuery]);
+  const [appliedDateFilter, setAppliedDateFilter] =
+    useState<DateRangeFilter>(null);
+  const [activeModels, setActiveModels] = useState<CodexModelUsage[]>([]);
   const percent = Math.max(
     0,
     Math.min(100, Math.round(progress?.percent ?? (loading ? 6 : 0))),
   );
-  const sections = [
-    {
-      id: "projects",
-      count: analytics?.projects.length ?? 0,
-      label: layout.projects,
-      content: (
-        <section className="analyticsBlock analyticsBlockProjects">
-          <h3>{text.projectsTitle}</h3>
-          <ClassicProjectRows
-            projects={analytics?.projects ?? []}
-            locale={locale}
-          />
-        </section>
-      ),
-    },
-    {
-      id: "sessions",
-      count: analytics?.sessions.length ?? 0,
-      label: layout.sessions,
-      content: (
-        <section className="analyticsBlock analyticsBlockSessions">
-          <h3>{text.sessionsTitle}</h3>
-          <div className="analyticsSessionTools">
-            <SearchField
-              className="analyticsSearch"
-              aria-label={layout.searchSessions}
-              placeholder={layout.searchSessions}
-              value={sessionQuery}
-              onValueChange={setSessionQuery}
-            />
-            <span>
-              {sessions.length} {layout.sessions}
-            </span>
-          </div>
-          <SessionTable
-            sessions={sessions}
-            locale={locale}
-            text={text}
-            pendingDeleteSessionId={sessionActions.pendingDeleteSessionId}
-            deletingSessionId={sessionActions.deletingSessionId}
-            onDeleteSession={sessionActions.handleDeleteSession}
-          />
-          {sessions.length === 0 ? (
-            <p className="analyticsNoResults">{layout.noResults}</p>
-          ) : null}
-        </section>
-      ),
-    },
-    {
-      id: "activity",
-      label: layout.activity,
-      content: (
-        <section className="analyticsBlock analyticsBlockHeatmap">
-          <h3>{uiCopy(locale).history}</h3>
-          <UsageHeatmap
-            buckets={analytics?.heatmap ?? []}
-            locale={locale}
-            copy={text}
-          />
-        </section>
-      ),
-    },
-    {
-      id: "prompts",
-      label: layout.prompts,
-      content: (
-        <section className="analyticsBlock analyticsBlockPrompts">
-          <h3>{text.topPromptsTitle}</h3>
-          <TopPrompts prompts={analytics?.topPrompts ?? []} locale={locale} />
-          {!analytics?.topPrompts.length ? (
-            <p className="analyticsNoResults">{layout.noResults}</p>
-          ) : null}
-        </section>
-      ),
-    },
-  ];
+
   return (
     <PageFrame kind="analysis" className="analyticsPage classicAnalyticsPage">
       <div className="analyticsShell">
@@ -179,44 +74,42 @@ export function AnalyticsPanel({
           snapshot={tokenUsage ?? null}
           error={tokenUsageError ?? null}
           locale={locale}
+          appliedFilter={appliedDateFilter}
+          onApplyFilter={setAppliedDateFilter}
+          onModelsChange={setActiveModels}
         />
         <SectionTabs
           label={text.title}
-          initial="sessions"
+          initial="requestLogs"
           sections={[
-            sections[1],
-            sections[0],
-            sections[2],
-            sections[3],
             {
-              id: "budget",
-              label: text.budgetTitle,
+              id: "requestLogs",
+              label: (locale ?? "").toLowerCase().startsWith("zh")
+                ? "请求日志"
+                : "Request logs",
+              count:
+                tokenUsage?.eventLogCount ??
+                tokenUsage?.ranges?.allTime.requests,
               content: (
-                <AnalyticsBudget
-                  analytics={analytics}
-                  weeklyBudgetUsd={weeklyBudgetUsd}
-                  saving={savingSettings}
-                  onUpdate={onUpdateWeeklyBudget}
-                  text={text}
+                <RequestLogsTable
+                  locale={locale}
+                  refreshKey={tokenUsage?.updatedAt}
+                  dateFilter={appliedDateFilter}
                 />
+              ),
+            },
+            {
+              id: "modelBreakdown",
+              label: (locale ?? "").toLowerCase().startsWith("zh")
+                ? "模型"
+                : "Models",
+              count: activeModels.length,
+              content: (
+                <ModelBreakdownTable models={activeModels} locale={locale} />
               ),
             },
           ]}
         />
-
-        <Presence present={!!sessionActions.pendingSession}>{sessionActions.pendingSession && (
-          <UtilityDialog
-            role="alertdialog"
-            title={text.sessionDeleteConfirm}
-            description={sessionActions.pendingSession.projectName + " · " + sessionActions.pendingSession.sessionId}
-            closeLabel={uiCopy(locale).close}
-            onClose={sessionActions.cancelDelete}
-            dismissible={!sessionActions.deletingSessionId}
-            showClose={false}
-            actions={<><button type="button" disabled={!!sessionActions.deletingSessionId} onClick={sessionActions.cancelDelete}>{uiCopy(locale).close}</button><button type="button" className="danger" disabled={!!sessionActions.deletingSessionId} onClick={() => void sessionActions.confirmDelete()}>{sessionActions.deletingSessionId ? text.sessionDeleting : text.sessionDeleteConfirm}</button></>}
-          />
-        )}
-        </Presence>
         {!loading && (!analytics || analytics.eventCount === 0) ? (
           <p className="analyticsNoResults">{text.emptyDescription}</p>
         ) : null}

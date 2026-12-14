@@ -69,6 +69,8 @@ export type CodexUsageMetrics = {
   realTotalTokens: number;
   cacheHitRate: number;
   totalCostUsd: number;
+  avgTokPerSec?: number | null;
+  avgFirstTokenMs?: number | null;
 };
 
 export type CodexUsageRanges = {
@@ -90,6 +92,8 @@ export type CodexModelUsage = {
   realTotalTokens: number;
   cacheHitRate: number;
   totalCostUsd: number;
+  avgTokPerSec?: number | null;
+  avgFirstTokenMs?: number | null;
 };
 
 export type CodexDailyUsage = {
@@ -104,6 +108,32 @@ export type CodexHourlyUsage = {
   requests: number;
   realTotalTokens: number;
   totalCostUsd: number;
+};
+
+export type CodexUsageEventRow = {
+  eventKey: string;
+  source: string;
+  sessionId: string;
+  timestamp: number;
+  model: string;
+  freshInputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  costUsd: number;
+  durationMs?: number | null;
+  firstTokenMs?: number | null;
+  costMultiplier?: number;
+};
+
+export type CodexUsageEventsPage = {
+  total: number;
+  items: CodexUsageEventRow[];
+};
+
+export type CodexUsageRangeDetail = {
+  metrics: CodexUsageMetrics;
+  models: CodexModelUsage[];
+  hourly: CodexHourlyUsage[];
 };
 
 export type CodexTokenUsageSnapshot = {
@@ -130,6 +160,8 @@ export type CodexTokenUsageSnapshot = {
   hourlyToday?: CodexHourlyUsage[];
   /** 最近 24 小时按滚动小时聚合。 */
   hourlyLast24h?: CodexHourlyUsage[];
+  /** 请求日志明细总条数。 */
+  eventLogCount?: number;
 };
 
 export type CodexBudgetAlert = "none" | "ok" | "warning" | "danger";

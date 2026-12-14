@@ -94,6 +94,8 @@ pub(crate) struct CodexTokenUsageSnapshot {
     pub(crate) hourly_today: Vec<CodexHourlyUsage>,
     /// 最近 24 小时按滚动小时聚合（共 24 桶）。
     pub(crate) hourly_last24h: Vec<CodexHourlyUsage>,
+    /// 明细表 `codex_usage_events` 的总条数（用于请求日志角标）。
+    pub(crate) event_log_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -144,6 +146,8 @@ pub(crate) struct CodexModelUsage {
     pub(crate) real_total_tokens: u64,
     pub(crate) cache_hit_rate: f64,
     pub(crate) total_cost_usd: f64,
+    pub(crate) avg_tok_per_sec: Option<f64>,
+    pub(crate) avg_first_token_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -387,6 +391,7 @@ pub(crate) fn collect_codex_token_usage_snapshot() -> Result<CodexTokenUsageSnap
                 snapshot.daily_trend = summary.daily_trend;
                 snapshot.hourly_today = summary.hourly_today;
                 snapshot.hourly_last24h = summary.hourly_last24h;
+                snapshot.event_log_count = summary.event_log_count;
             }
             Err(error) => {
                 log::warn!("同步本地用量数据库失败，回退到仅本次扫描结果: {error}");
@@ -634,6 +639,8 @@ impl MetricsAcc {
             real_total_tokens: m.real_total_tokens,
             cache_hit_rate: m.cache_hit_rate,
             total_cost_usd: m.total_cost_usd,
+            avg_tok_per_sec: None,
+            avg_first_token_ms: None,
         }
     }
 }
@@ -677,6 +684,7 @@ fn build_codex_token_usage_snapshot_with_events(
         daily_trend: Vec::new(),
         hourly_today: Vec::new(),
         hourly_last24h: Vec::new(),
+        event_log_count: 0,
     };
     let mut accounts: HashMap<String, CodexAccountTokenUsage> = HashMap::new();
 
@@ -753,6 +761,7 @@ fn build_codex_token_usage_snapshot_with_events(
                 cache_read_tokens: cache_read,
                 cache_creation_tokens: cache_creation,
                 cost_usd: cost,
+                duration_ms: event.duration_ms,
             });
 
             for (i, start) in range_starts.iter().enumerate() {

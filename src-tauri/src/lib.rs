@@ -844,6 +844,40 @@ async fn get_codex_token_usage() -> Result<token_usage::CodexTokenUsageSnapshot,
 }
 
 #[tauri::command]
+async fn get_codex_usage_events_page(
+    offset: usize,
+    limit: usize,
+    start_date: Option<String>,
+    end_date: Option<String>,
+) -> Result<usage_db::CodexUsageEventsPage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = usage_db::default_usage_db_path()?;
+        usage_db::query_usage_events_page(
+            &path,
+            offset,
+            limit,
+            start_date.as_deref(),
+            end_date.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| format!("读取请求日志分页失败: {error}"))?
+}
+
+#[tauri::command]
+async fn get_codex_usage_range_detail(
+    start_date: String,
+    end_date: String,
+) -> Result<usage_db::CodexUsageRangeDetail, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = usage_db::default_usage_db_path()?;
+        usage_db::query_usage_range_detail(&path, &start_date, &end_date)
+    })
+    .await
+    .map_err(|error| format!("读取日期区间用量失败: {error}"))?
+}
+
+#[tauri::command]
 async fn get_codex_cost_analytics(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -3271,6 +3305,8 @@ pub fn run() {
             warmup_account,
             use_reset_credit,
             get_codex_token_usage,
+            get_codex_usage_events_page,
+            get_codex_usage_range_detail,
             get_codex_cost_analytics,
             get_cached_codex_cost_analytics,
             refresh_codex_cost_analytics,
