@@ -11,6 +11,8 @@ export function AnalyticsView({ c }: { c: CodexController }) {
       progress={c.costAnalyticsProgress}
       weeklyBudgetUsd={c.settings.codexAnalyticsWeeklyBudgetUsd}
       savingSettings={c.savingSettings}
+      tokenUsage={c.tokenUsage}
+      tokenUsageError={c.tokenUsageError}
       onRefresh={() => {
         void c.refreshCostAnalytics(false);
         void c.refreshTokenUsage(true);

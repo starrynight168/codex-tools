@@ -11,6 +11,7 @@ import { getPageLayoutCopy } from "../i18n/pageLayoutCopy";
 import { AnalyticsOverview } from "./analytics/AnalyticsOverview";
 import { SectionTabs } from "./ui/SectionTabs";
 import { AnalyticsBudget } from "./analytics/AnalyticsBudget";
+import { UsageMetricsPanel } from "./analytics/UsageMetricsPanel";
 import { UsageHeatmap } from "./analytics/UsageHeatmap";
 import { SessionTable } from "./analytics/SessionTable";
 import { TopPrompts } from "./analytics/TopPrompts";
@@ -30,6 +31,8 @@ export function AnalyticsPanel({
   progress,
   weeklyBudgetUsd,
   savingSettings,
+  tokenUsage,
+  tokenUsageError,
   onExport,
   onRefresh,
   onDeleteSession,
@@ -174,6 +177,11 @@ export function AnalyticsPanel({
           </div>
         ) : null}
         <AnalyticsOverview analytics={analytics} text={text} locale={locale} />
+        <UsageMetricsPanel
+          snapshot={tokenUsage ?? null}
+          error={tokenUsageError ?? null}
+          locale={locale}
+        />
         <SectionTabs
           label={text.title}
           initial="sessions"
