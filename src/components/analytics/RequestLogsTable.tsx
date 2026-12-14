@@ -162,7 +162,7 @@ export function RequestLogsTable({
                   >
                     <td>{formatTime(row.timestamp, locale)}</td>
                     <td>
-                      {row.source === "cc_switch"
+                      {row.source === "cc_switch" || row.source === "cc_archive"
                         ? t("cc-switch 历史", "cc-switch")
                         : t("本地日志", "Local")}
                     </td>
@@ -301,7 +301,7 @@ export function RequestLogsTable({
                 <div>
                   <span>{t("来源", "Source")}</span>
                   <b>
-                    {selected.source === "cc_switch"
+                    {selected.source === "cc_switch" || selected.source === "cc_archive"
                       ? t("cc-switch 历史", "cc-switch")
                       : t("本地会话日志", "Local session")}
                   </b>
