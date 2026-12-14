@@ -15,7 +15,7 @@ export function AnalyticsView({ c }: { c: CodexController }) {
       tokenUsageError={c.tokenUsageError}
       onRefresh={() => {
         void c.refreshCostAnalytics(false);
-        void c.refreshTokenUsage(true);
+        void c.refreshTokenUsage(true, true);
       }}
       onExport={(format) => void c.exportCostAnalytics(format)}
       onDeleteSession={(session) => void c.onDeleteCodexSession(session)}

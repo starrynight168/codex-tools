@@ -62,6 +62,7 @@ import {
 import { buildUsageRefreshNotice } from "../utils/usageRefreshNotice";
 import { persistLocaleWhenReady } from "../utils/localePersistence";
 import { createDeferredInitialization } from "../utils/deferredInitialization";
+import { createQueuedRefresh } from "../utils/queuedRefresh";
 
 const COST_ANALYTICS_STALE_MS = 30 * 60 * 1000;
 const UPDATE_CHECK_MS = 60 * 60 * 1000;
@@ -370,7 +371,7 @@ export function useCodexController(
   const remoteProxyStatusesRawRef = useRef<Record<string, RemoteProxyStatus>>({});
   const remoteProxyAutoRedeployInFlightRef = useRef(false);
   const remoteProxyAutoRedeployRef = useRef<() => Promise<void>>(async () => {});
-  const tokenUsageRefreshInFlightRef = useRef(false);
+  const tokenUsageRefreshQueueRef = useRef(createQueuedRefresh());
   const usageBootstrapStartedRef = useRef(false);
   const usageRefreshCountRef = useRef(0);
   const usageRefreshSequenceRef = useRef(0);
@@ -818,11 +819,7 @@ export function useCodexController(
   );
 
   const refreshTokenUsage = useCallback(
-    async (quiet = false) => {
-      if (tokenUsageRefreshInFlightRef.current) {
-        return;
-      }
-      tokenUsageRefreshInFlightRef.current = true;
+    async (quiet = false, queueAfterCurrent = false) => tokenUsageRefreshQueueRef.current(async () => {
       try {
         if (!quiet) {
           setRefreshingTokenUsage(true);
@@ -842,12 +839,11 @@ export function useCodexController(
           });
         }
       } finally {
-        tokenUsageRefreshInFlightRef.current = false;
         if (!quiet) {
           setRefreshingTokenUsage(false);
         }
       }
-    },
+    }, queueAfterCurrent),
     [copy.notices, localizeError],
   );
 
