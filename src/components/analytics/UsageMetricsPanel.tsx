@@ -200,9 +200,14 @@ export function UsageMetricsPanel({
     y: number;
     w: number;
   } | null>(null);
-  const [selDetail, setSelDetail] = useState<CodexUsageRangeDetail | null>(null);
-  const [appliedDetail, setAppliedDetail] =
-    useState<CodexUsageRangeDetail | null>(null);
+  const [selDetail, setSelDetail] = useState<{
+    key: string;
+    data: CodexUsageRangeDetail;
+  } | null>(null);
+  const [appliedDetail, setAppliedDetail] = useState<{
+    key: string;
+    data: CodexUsageRangeDetail;
+  } | null>(null);
   const calScrollRef = useRef<HTMLDivElement | null>(null);
 
   const zh = (locale ?? "").toLowerCase().startsWith("zh");
@@ -217,8 +222,14 @@ export function UsageMetricsPanel({
         ? [selStart, selStart]
         : [null, null];
 
+  const selKey =
+    rangeLo && rangeHi ? `${rangeLo}:${rangeHi}:${snapshot?.updatedAt ?? 0}` : null;
+  const appliedKey = appliedFilter
+    ? `${appliedFilter.startDate}:${appliedFilter.endDate}:${snapshot?.updatedAt ?? 0}`
+    : null;
+
   useEffect(() => {
-    if (!rangeLo || !rangeHi) {
+    if (!rangeLo || !rangeHi || !selKey) {
       return;
     }
     let cancelled = false;
@@ -228,7 +239,7 @@ export function UsageMetricsPanel({
     })
       .then((res) => {
         if (!cancelled) {
-          setSelDetail(res);
+          setSelDetail({ key: selKey, data: res });
         }
       })
       .catch(() => {
@@ -239,10 +250,10 @@ export function UsageMetricsPanel({
     return () => {
       cancelled = true;
     };
-  }, [rangeLo, rangeHi, snapshot?.updatedAt]);
+  }, [rangeLo, rangeHi, selKey]);
 
   useEffect(() => {
-    if (!appliedFilter) {
+    if (!appliedFilter || !appliedKey) {
       return;
     }
     let cancelled = false;
@@ -252,7 +263,7 @@ export function UsageMetricsPanel({
     })
       .then((res) => {
         if (!cancelled) {
-          setAppliedDetail(res);
+          setAppliedDetail({ key: appliedKey, data: res });
         }
       })
       .catch(() => {
@@ -263,10 +274,12 @@ export function UsageMetricsPanel({
     return () => {
       cancelled = true;
     };
-  }, [appliedFilter, snapshot?.updatedAt]);
+  }, [appliedFilter, appliedKey]);
 
-  const activeSelDetail = rangeLo && rangeHi ? selDetail : null;
-  const activeAppliedDetail = appliedFilter ? appliedDetail : null;
+  const activeSelDetail =
+    selKey && selDetail?.key === selKey ? selDetail.data : null;
+  const activeAppliedDetail =
+    appliedKey && appliedDetail?.key === appliedKey ? appliedDetail.data : null;
 
   const metrics = appliedFilter
     ? activeAppliedDetail?.metrics

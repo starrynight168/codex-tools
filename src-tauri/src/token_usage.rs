@@ -2306,14 +2306,23 @@ fn parse_token_session_lines<R: BufRead>(
         // 后续 token_count 事件沿用该模型（与 cc-switch 的取法一致）。
         if line.contains("\"turn_context\"") || line.contains("\"thread_settings_applied\"") {
             if let Ok(root) = serde_json::from_str::<Value>(&line) {
-                if let Some(model) = extract_model_from_value(&root) {
-                    current_model = Some(model);
-                }
-                if let Some(tier) = extract_service_tier_from_value(&root) {
-                    current_service_tier = Some(tier);
-                }
-                if let Some(effort) = extract_reasoning_effort_from_value(&root) {
-                    current_reasoning_effort = Some(effort);
+                if line.contains("\"thread_settings_applied\"") {
+                    if let Some(model) = extract_model_from_value(&root) {
+                        current_model = Some(model);
+                    }
+                    // thread_settings_applied 是完整设置快照：若未带 service_tier 则回退默认档位
+                    current_service_tier = extract_service_tier_from_value(&root);
+                    current_reasoning_effort = extract_reasoning_effort_from_value(&root);
+                } else {
+                    if let Some(model) = extract_model_from_value(&root) {
+                        current_model = Some(model);
+                    }
+                    if let Some(tier) = extract_service_tier_from_value(&root) {
+                        current_service_tier = Some(tier);
+                    }
+                    if let Some(effort) = extract_reasoning_effort_from_value(&root) {
+                        current_reasoning_effort = Some(effort);
+                    }
                 }
             }
         }

@@ -315,7 +315,7 @@ fn file_signature(path: &Path) -> Option<String> {
         })
         .unwrap_or((0, 0));
     Some(format!(
-        "v7:{}:{}:{}:{}",
+        "v8:{}:{}:{}:{}",
         meta.len(),
         mtime,
         wal_len,
@@ -422,8 +422,11 @@ fn import_cc_switch_db_if_needed(conn: &mut Connection, cc_db_path: &Path) -> Re
                 cost_multiplier,
                 status_code,
             ) = row.map_err(|error| format!("解析 cc-switch 明细行失败: {error}"))?;
-            let sid = explicit_sid
-                .unwrap_or_else(|| extract_session_id_from_request_id(&req_id).to_string());
+            let sid = if req_id.starts_with("codex_session:thread-v1:") {
+                extract_session_id_from_request_id(&req_id).to_string()
+            } else {
+                explicit_sid.unwrap_or_else(|| req_id.clone())
+            };
             let model = {
                 let normalized = normalize_codex_model(&raw_model);
                 if normalized.is_empty() {
@@ -526,6 +529,9 @@ fn import_cc_switch_db_if_needed(conn: &mut Connection, cc_db_path: &Path) -> Re
     let tx = conn
         .transaction()
         .map_err(|error| format!("开启事务失败: {error}"))?;
+    // 清理旧 cc_switch 明细后再全量重建，避免键规则变更或已归档记录残留导致重复统计
+    tx.execute("DELETE FROM codex_usage_events WHERE source = 'cc_switch'", [])
+        .map_err(|error| format!("清理旧 cc-switch 明细失败: {error}"))?;
     {
         let mut insert_event = tx
             .prepare(
@@ -757,6 +763,47 @@ pub(crate) fn query_usage_range_detail(
         Vec::new()
     };
 
+    let mut rollup_dates: std::collections::HashSet<String> = std::collections::HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT date, model, requests, fresh_input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd
+                 FROM codex_usage_daily_rollups
+                 WHERE date >= ?1 AND date <= ?2",
+            )
+            .map_err(|error| format!("准备区间日聚合查询失败: {error}"))?;
+        let rows = stmt
+            .query_map(params![lo_date, hi_date], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, f64>(7)?,
+                ))
+            })
+            .map_err(|error| format!("执行区间日聚合查询失败: {error}"))?;
+
+        for row in rows {
+            let (date, model, reqs, fresh_in, out, cr, cc, cost) =
+                row.map_err(|error| format!("解析区间日聚合失败: {error}"))?;
+            rollup_dates.insert(date);
+            let reqs = reqs.max(0) as usize;
+            let fresh_in = fresh_in.max(0) as u64;
+            let out = out.max(0) as u64;
+            let cr = cr.max(0) as u64;
+            let cc = cc.max(0) as u64;
+            total_acc.add_counts(reqs, fresh_in, out, cr, cc, cost);
+            models_map
+                .entry(model)
+                .or_default()
+                .add_counts(reqs, fresh_in, out, cr, cc, cost);
+        }
+    }
+
     {
         let mut stmt = conn
             .prepare(
@@ -784,6 +831,11 @@ pub(crate) fn query_usage_range_detail(
         for row in rows {
             let (ts, model, fresh_in, out, cr, cc, cost, dur, ttft) =
                 row.map_err(|error| format!("解析区间行失败: {error}"))?;
+            if let Some(d) = local_date_key(ts) {
+                if rollup_dates.contains(&d) {
+                    continue;
+                }
+            }
             let fresh_in = fresh_in.max(0) as u64;
             let out = out.max(0) as u64;
             let cr = cr.max(0) as u64;
@@ -796,45 +848,6 @@ pub(crate) fn query_usage_range_detail(
                 let hour_idx = ((ts - start_ts) / 3600).clamp(0, 23) as usize;
                 hourly_acc[hour_idx].add_counts(1, fresh_in, out, cr, cc, cost);
             }
-        }
-    }
-
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT date, model, requests, fresh_input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd
-                 FROM codex_usage_daily_rollups
-                 WHERE date >= ?1 AND date <= ?2",
-            )
-            .map_err(|error| format!("准备区间日聚合查询失败: {error}"))?;
-        let rows = stmt
-            .query_map(params![lo_date, hi_date], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, f64>(7)?,
-                ))
-            })
-            .map_err(|error| format!("执行区间日聚合查询失败: {error}"))?;
-
-        for row in rows {
-            let (_date, model, reqs, fresh_in, out, cr, cc, cost) =
-                row.map_err(|error| format!("解析区间日聚合失败: {error}"))?;
-            let reqs = reqs.max(0) as usize;
-            let fresh_in = fresh_in.max(0) as u64;
-            let out = out.max(0) as u64;
-            let cr = cr.max(0) as u64;
-            let cc = cc.max(0) as u64;
-            total_acc.add_counts(reqs, fresh_in, out, cr, cc, cost);
-            models_map
-                .entry(model)
-                .or_default()
-                .add_counts(reqs, fresh_in, out, cr, cc, cost);
         }
     }
 
@@ -1049,86 +1062,8 @@ fn aggregate_usage_from_conn(
     let current_hour_start = now - now.rem_euclid(3600);
     let rolling_start = current_hour_start.saturating_sub(23 * 3600);
 
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT timestamp, model, fresh_input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, duration_ms, first_token_ms
-                 FROM codex_usage_events",
-            )
-            .map_err(|error| format!("读取本地用量明细失败: {error}"))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, f64>(6)?,
-                    row.get::<_, Option<i64>>(7).unwrap_or(None),
-                    row.get::<_, Option<i64>>(8).unwrap_or(None),
-                ))
-            })
-            .map_err(|error| format!("遍历本地用量明细失败: {error}"))?;
-
-        for row in rows {
-            let (ts, model, fresh_in, out, cr, cc, cost, dur, ttft) =
-                row.map_err(|error| format!("解析本地用量明细失败: {error}"))?;
-            summary.event_log_count += 1;
-            let fresh_in = fresh_in.max(0) as u64;
-            let out = out.max(0) as u64;
-            let cr = cr.max(0) as u64;
-            let cc = cc.max(0) as u64;
-            let total_input = fresh_in.saturating_add(cr);
-            let totals = CodexTokenTotals {
-                input_tokens: total_input,
-                cached_input_tokens: cr,
-                output_tokens: out,
-                reasoning_output_tokens: 0,
-                total_tokens: total_input.saturating_add(out),
-            };
-            if ts >= last_24h_start {
-                summary.last_24h.add(&totals);
-            }
-            if ts >= last_3d_start {
-                summary.last_3d.add(&totals);
-            }
-            if ts >= last_7d_start {
-                summary.last_7d.add(&totals);
-            }
-            if ts >= last_30d_start {
-                summary.last_30d.add(&totals);
-            }
-            for (i, start) in range_starts.iter().enumerate() {
-                if let Some(start) = start {
-                    if ts < *start {
-                        continue;
-                    }
-                }
-                range_totals[i].add_counts(1, fresh_in, out, cr, cc, cost);
-                let m_acc = range_models[i].entry(model.clone()).or_default();
-                m_acc.add_counts(1, fresh_in, out, cr, cc, cost);
-                m_acc.observe_perf(out, dur, ttft);
-            }
-            if let Some(date) = local_date_key(ts) {
-                daily
-                    .entry(date)
-                    .or_default()
-                    .add_counts(1, fresh_in, out, cr, cc, cost);
-            }
-            if ts >= today_start {
-                let hour_idx = ((ts - today_start) / 3600).clamp(0, 23) as usize;
-                hourly_today_acc[hour_idx].add_counts(1, fresh_in, out, cr, cc, cost);
-            }
-            if ts >= rolling_start && ts <= now {
-                let bucket = ((ts - rolling_start) / 3600).clamp(0, 23) as usize;
-                hourly_24h_acc[bucket].add_counts(1, fresh_in, out, cr, cc, cost);
-            }
-        }
-    }
-
-    // 补上未被明细覆盖的历史日聚合（如 30 天之前的 cc-switch usage_daily_rollups）
+    // 先读取已归档的日汇总，并记录已归档日期集合，避免已归档日与本地残留明细重复计入
+    let mut rollup_dates: std::collections::HashSet<String> = std::collections::HashSet::new();
     {
         let mut stmt = conn
             .prepare(
@@ -1154,6 +1089,7 @@ fn aggregate_usage_from_conn(
         for row in rows {
             let (date, model, reqs, fresh_in, out, cr, cc, cost) =
                 row.map_err(|error| format!("解析本地日聚合失败: {error}"))?;
+            rollup_dates.insert(date.clone());
             let reqs = reqs.max(0) as usize;
             let fresh_in = fresh_in.max(0) as u64;
             let out = out.max(0) as u64;
@@ -1201,6 +1137,91 @@ fn aggregate_usage_from_conn(
                 .entry(date)
                 .or_default()
                 .add_counts(reqs, fresh_in, out, cr, cc, cost);
+        }
+    }
+
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT timestamp, model, fresh_input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, duration_ms, first_token_ms
+                 FROM codex_usage_events",
+            )
+            .map_err(|error| format!("读取本地用量明细失败: {error}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, f64>(6)?,
+                    row.get::<_, Option<i64>>(7).unwrap_or(None),
+                    row.get::<_, Option<i64>>(8).unwrap_or(None),
+                ))
+            })
+            .map_err(|error| format!("遍历本地用量明细失败: {error}"))?;
+
+        for row in rows {
+            let (ts, model, fresh_in, out, cr, cc, cost, dur, ttft) =
+                row.map_err(|error| format!("解析本地用量明细失败: {error}"))?;
+            summary.event_log_count += 1;
+            let date_opt = local_date_key(ts);
+            if let Some(ref d) = date_opt {
+                if rollup_dates.contains(d) {
+                    continue;
+                }
+            }
+            let fresh_in = fresh_in.max(0) as u64;
+            let out = out.max(0) as u64;
+            let cr = cr.max(0) as u64;
+            let cc = cc.max(0) as u64;
+            let total_input = fresh_in.saturating_add(cr);
+            let totals = CodexTokenTotals {
+                input_tokens: total_input,
+                cached_input_tokens: cr,
+                output_tokens: out,
+                reasoning_output_tokens: 0,
+                total_tokens: total_input.saturating_add(out),
+            };
+            if ts >= last_24h_start {
+                summary.last_24h.add(&totals);
+            }
+            if ts >= last_3d_start {
+                summary.last_3d.add(&totals);
+            }
+            if ts >= last_7d_start {
+                summary.last_7d.add(&totals);
+            }
+            if ts >= last_30d_start {
+                summary.last_30d.add(&totals);
+            }
+            for (i, start) in range_starts.iter().enumerate() {
+                if let Some(start) = start {
+                    if ts < *start {
+                        continue;
+                    }
+                }
+                range_totals[i].add_counts(1, fresh_in, out, cr, cc, cost);
+                let m_acc = range_models[i].entry(model.clone()).or_default();
+                m_acc.add_counts(1, fresh_in, out, cr, cc, cost);
+                m_acc.observe_perf(out, dur, ttft);
+            }
+            if let Some(date) = date_opt {
+                daily
+                    .entry(date)
+                    .or_default()
+                    .add_counts(1, fresh_in, out, cr, cc, cost);
+            }
+            if ts >= today_start {
+                let hour_idx = ((ts - today_start) / 3600).clamp(0, 23) as usize;
+                hourly_today_acc[hour_idx].add_counts(1, fresh_in, out, cr, cc, cost);
+            }
+            if ts >= rolling_start && ts <= now {
+                let bucket = ((ts - rolling_start) / 3600).clamp(0, 23) as usize;
+                hourly_24h_acc[bucket].add_counts(1, fresh_in, out, cr, cc, cost);
+            }
         }
     }
 
