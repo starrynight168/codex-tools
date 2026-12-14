@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { PageFrame } from "./ui/PageFrame";
 import { ClassicAnalyticsHeader } from "./classic/ClassicAnalyticsHeader";
 import { useI18n } from "../i18n/I18nProvider";
@@ -6,7 +7,7 @@ import { SectionTabs } from "./ui/SectionTabs";
 import { UsageMetricsPanel, type DateRangeFilter } from "./analytics/UsageMetricsPanel";
 import { RequestLogsTable } from "./analytics/RequestLogsTable";
 import { ModelBreakdownTable } from "./analytics/ModelBreakdownTable";
-import type { CodexModelUsage } from "../types/app";
+import type { CcSwitchImportResult, CodexModelUsage } from "../types/app";
 import {
   formatNumber,
   progressStageLabel,
@@ -29,6 +30,47 @@ export function AnalyticsPanel({
   const [appliedDateFilter, setAppliedDateFilter] =
     useState<DateRangeFilter>(null);
   const [activeModels, setActiveModels] = useState<CodexModelUsage[]>([]);
+  const [importingCcSwitch, setImportingCcSwitch] = useState(false);
+  const [ccImportNotice, setCcImportNotice] = useState<{
+    tone: "ok" | "danger";
+    title: string;
+    detail: string;
+  } | null>(null);
+  const zh = (locale ?? "").toLowerCase().startsWith("zh");
+
+  const handleImportCcSwitch = async () => {
+    if (importingCcSwitch) {
+      return;
+    }
+    setImportingCcSwitch(true);
+    setCcImportNotice(null);
+    try {
+      const result = await invoke<CcSwitchImportResult>("import_cc_switch_usage");
+      const baseText = result.alreadyUpToDate
+        ? zh
+          ? "cc-switch 历史数据已是最新，无需重复导入。"
+          : "cc-switch history is already up to date."
+        : zh
+          ? `已导入 ${result.importedEvents} 条请求明细、${result.importedRollups} 条日汇总。`
+          : `Imported ${result.importedEvents} events and ${result.importedRollups} daily rollups.`;
+      const detail = result.warning ? `${baseText} ${result.warning}` : baseText;
+      setCcImportNotice({
+        tone: "ok",
+        title: zh ? "cc-switch 导入完成" : "cc-switch import complete",
+        detail,
+      });
+      onRefresh?.();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setCcImportNotice({
+        tone: "danger",
+        title: zh ? "cc-switch 导入失败" : "cc-switch import failed",
+        detail: message,
+      });
+    } finally {
+      setImportingCcSwitch(false);
+    }
+  };
   const percent = Math.max(
     0,
     Math.min(100, Math.round(progress?.percent ?? (loading ? 6 : 0))),
@@ -40,10 +82,21 @@ export function AnalyticsPanel({
         <ClassicAnalyticsHeader
           text={text}
           loading={loading}
+          importingCcSwitch={importingCcSwitch}
           exporting={exporting}
+          onImportCcSwitch={() => void handleImportCcSwitch()}
           onRefresh={onRefresh}
           onExport={onExport}
         />
+        {ccImportNotice ? (
+          <div
+            className={`analyticsNotice tone-${ccImportNotice.tone}`}
+            role={ccImportNotice.tone === "danger" ? "alert" : "status"}
+          >
+            <strong>{ccImportNotice.title}</strong>
+            <span>{ccImportNotice.detail}</span>
+          </div>
+        ) : null}
         {error ? (
           <div className="analyticsNotice tone-danger" role="alert">
             <strong>{text.errorTitle}</strong>

@@ -175,6 +175,13 @@ export type CodexTokenUsageSnapshot = {
   ccSwitchSyncWarning?: string | null;
 };
 
+export type CcSwitchImportResult = {
+  importedEvents: number;
+  importedRollups: number;
+  alreadyUpToDate: boolean;
+  warning?: string | null;
+};
+
 export type CodexBudgetAlert = "none" | "ok" | "warning" | "danger";
 
 export type CodexProjectCostBreakdown = {

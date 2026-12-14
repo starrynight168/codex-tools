@@ -379,10 +379,8 @@ pub(crate) fn collect_codex_token_usage_snapshot() -> Result<CodexTokenUsageSnap
     };
 
     if let Ok(usage_db_path) = crate::usage_db::default_usage_db_path() {
-        let cc_db_path = crate::usage_db::default_cc_switch_db_path();
         match crate::usage_db::sync_and_aggregate_codex_usage(
             &usage_db_path,
-            cc_db_path.as_deref(),
             &local_events,
             now,
         ) {

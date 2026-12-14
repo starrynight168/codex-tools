@@ -17,6 +17,7 @@ mod app_paths;
 mod auth;
 mod authorization_apps;
 mod claude;
+mod cc_switch_import;
 mod cli;
 mod cloudflared_service;
 mod command_line;
@@ -841,6 +842,18 @@ async fn get_codex_token_usage() -> Result<token_usage::CodexTokenUsageSnapshot,
     tauri::async_runtime::spawn_blocking(token_usage::collect_codex_token_usage_snapshot)
         .await
         .map_err(|error| format!("统计 Codex token 用量失败: {error}"))?
+}
+
+#[tauri::command]
+async fn import_cc_switch_usage() -> Result<cc_switch_import::CcSwitchImportResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let usage_db_path = usage_db::default_usage_db_path()?;
+        let cc_db_path = cc_switch_import::default_cc_switch_db_path()
+            .ok_or_else(|| "无法定位 HOME 目录下的 .cc-switch/cc-switch.db".to_string())?;
+        cc_switch_import::import_cc_switch_usage(&usage_db_path, &cc_db_path)
+    })
+    .await
+    .map_err(|error| format!("导入 cc-switch 用量失败: {error}"))?
 }
 
 #[tauri::command]
@@ -3305,6 +3318,7 @@ pub fn run() {
             warmup_account,
             use_reset_credit,
             get_codex_token_usage,
+            import_cc_switch_usage,
             get_codex_usage_events_page,
             get_codex_usage_range_detail,
             get_codex_cost_analytics,
