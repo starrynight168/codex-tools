@@ -1,11 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  CodexModelUsage,
   CodexTokenUsageSnapshot,
   CodexUsageMetrics,
   CodexUsageRangeDetail,
 } from "../../types/app";
 import { formatTokenCount } from "../../utils/usage";
+
+const EMPTY_MODELS: CodexModelUsage[] = [];
 
 type RangeKey = "today" | "last24h" | "last7d" | "last14d" | "last30d" | "all";
 
@@ -234,7 +237,7 @@ export function UsageMetricsPanel({
     return () => {
       cancelled = true;
     };
-  }, [rangeLo, rangeHi]);
+  }, [rangeLo, rangeHi, snapshot?.updatedAt]);
 
   useEffect(() => {
     if (!appliedFilter) {
@@ -259,14 +262,18 @@ export function UsageMetricsPanel({
     return () => {
       cancelled = true;
     };
-  }, [appliedFilter]);
+  }, [appliedFilter, snapshot?.updatedAt]);
 
   const metrics = appliedFilter
     ? appliedDetail?.metrics
     : pickMetrics(snapshot, rangeKey);
-  const models = appliedFilter
-    ? (appliedDetail?.models ?? [])
-    : (snapshot?.modelsByRange?.[rangeKey] ?? []);
+  const models = useMemo(
+    () =>
+      appliedFilter
+        ? (appliedDetail?.models ?? EMPTY_MODELS)
+        : (snapshot?.modelsByRange?.[rangeKey] ?? EMPTY_MODELS),
+    [appliedFilter, appliedDetail?.models, snapshot?.modelsByRange, rangeKey],
+  );
 
   useEffect(() => {
     onModelsChange?.(models);

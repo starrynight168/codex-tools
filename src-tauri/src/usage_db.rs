@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -20,12 +20,22 @@ pub(crate) struct UsageEventInput {
     pub(crate) session_id: String,
     pub(crate) timestamp: i64,
     pub(crate) model: String,
+    pub(crate) request_model: Option<String>,
     pub(crate) fresh_input_tokens: u64,
     pub(crate) output_tokens: u64,
     pub(crate) cache_read_tokens: u64,
     pub(crate) cache_creation_tokens: u64,
+    pub(crate) reasoning_tokens: u64,
+    pub(crate) input_cost_usd: Option<f64>,
+    pub(crate) output_cost_usd: Option<f64>,
+    pub(crate) cache_read_cost_usd: Option<f64>,
+    pub(crate) cache_creation_cost_usd: Option<f64>,
     pub(crate) cost_usd: f64,
     pub(crate) duration_ms: Option<i64>,
+    pub(crate) cost_multiplier: f64,
+    pub(crate) service_tier: Option<String>,
+    pub(crate) reasoning_effort: Option<String>,
+    pub(crate) cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -230,7 +240,17 @@ fn open_usage_db(path: &Path) -> Result<Connection, String> {
             cost_usd REAL NOT NULL,
             duration_ms INTEGER,
             first_token_ms INTEGER,
-            cost_multiplier REAL NOT NULL DEFAULT 1.0
+            cost_multiplier REAL NOT NULL DEFAULT 1.0,
+            request_model TEXT,
+            reasoning_tokens INTEGER,
+            input_cost_usd REAL,
+            output_cost_usd REAL,
+            cache_read_cost_usd REAL,
+            cache_creation_cost_usd REAL,
+            status_code INTEGER,
+            service_tier TEXT,
+            reasoning_effort TEXT,
+            cwd TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_codex_usage_events_ts ON codex_usage_events(timestamp);
         CREATE TABLE IF NOT EXISTS codex_usage_daily_rollups (
@@ -257,6 +277,16 @@ fn open_usage_db(path: &Path) -> Result<Connection, String> {
         "ALTER TABLE codex_usage_events ADD COLUMN duration_ms INTEGER",
         "ALTER TABLE codex_usage_events ADD COLUMN first_token_ms INTEGER",
         "ALTER TABLE codex_usage_events ADD COLUMN cost_multiplier REAL NOT NULL DEFAULT 1.0",
+        "ALTER TABLE codex_usage_events ADD COLUMN request_model TEXT",
+        "ALTER TABLE codex_usage_events ADD COLUMN reasoning_tokens INTEGER",
+        "ALTER TABLE codex_usage_events ADD COLUMN input_cost_usd REAL",
+        "ALTER TABLE codex_usage_events ADD COLUMN output_cost_usd REAL",
+        "ALTER TABLE codex_usage_events ADD COLUMN cache_read_cost_usd REAL",
+        "ALTER TABLE codex_usage_events ADD COLUMN cache_creation_cost_usd REAL",
+        "ALTER TABLE codex_usage_events ADD COLUMN status_code INTEGER",
+        "ALTER TABLE codex_usage_events ADD COLUMN service_tier TEXT",
+        "ALTER TABLE codex_usage_events ADD COLUMN reasoning_effort TEXT",
+        "ALTER TABLE codex_usage_events ADD COLUMN cwd TEXT",
     ] {
         let _ = conn.execute(alter_sql, []);
     }
@@ -271,7 +301,26 @@ fn file_signature(path: &Path) -> Option<String> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    Some(format!("v5:{}:{}", meta.len(), mtime))
+    let wal_path = PathBuf::from(format!("{}-wal", path.display()));
+    let (wal_len, wal_mtime) = fs::metadata(&wal_path)
+        .ok()
+        .map(|wm| {
+            let wt = wm
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (wm.len(), wt)
+        })
+        .unwrap_or((0, 0));
+    Some(format!(
+        "v7:{}:{}:{}:{}",
+        meta.len(),
+        mtime,
+        wal_len,
+        wal_mtime
+    ))
 }
 
 fn import_cc_switch_db_if_needed(conn: &mut Connection, cc_db_path: &Path) -> Result<(), String> {
@@ -296,24 +345,33 @@ fn import_cc_switch_db_if_needed(conn: &mut Connection, cc_db_path: &Path) -> Re
     .map_err(|error| format!("只读打开 cc-switch.db 失败: {error}"))?;
 
     // 1. 导入 proxy_request_logs 中的 codex 明细
-    let mut events_to_insert: Vec<(
-        String,
-        String,
-        i64,
-        String,
-        u64,
-        u64,
-        u64,
-        u64,
-        f64,
-        Option<i64>,
-        Option<i64>,
-        f64,
-    )> = Vec::new();
+    struct CcImportRow {
+        key: String,
+        sid: String,
+        ts: i64,
+        model: String,
+        request_model: Option<String>,
+        fresh_in: u64,
+        out: u64,
+        cr: u64,
+        cc: u64,
+        in_cost: Option<f64>,
+        out_cost: Option<f64>,
+        cr_cost: Option<f64>,
+        cc_cost: Option<f64>,
+        cost: f64,
+        dur: Option<i64>,
+        ttft: Option<i64>,
+        mult: f64,
+        status_code: Option<i64>,
+    }
+    let mut events_to_insert: Vec<CcImportRow> = Vec::new();
     {
         let mut stmt = cc_conn
             .prepare(
-                "SELECT request_id, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, CAST(total_cost_usd AS REAL), created_at, COALESCE(duration_ms, latency_ms), first_token_ms, CAST(cost_multiplier AS REAL)
+                "SELECT request_id, model, request_model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                        CAST(input_cost_usd AS REAL), CAST(output_cost_usd AS REAL), CAST(cache_read_cost_usd AS REAL), CAST(cache_creation_cost_usd AS REAL),
+                        CAST(total_cost_usd AS REAL), created_at, COALESCE(duration_ms, latency_ms), first_token_ms, CAST(cost_multiplier AS REAL), status_code
                  FROM proxy_request_logs
                  WHERE app_type = 'codex'",
             )
@@ -323,15 +381,21 @@ fn import_cc_switch_db_if_needed(conn: &mut Connection, cc_db_path: &Path) -> Re
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(2).unwrap_or(None),
                     row.get::<_, i64>(3)?,
                     row.get::<_, i64>(4)?,
                     row.get::<_, i64>(5)?,
-                    row.get::<_, f64>(6).unwrap_or(0.0),
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, Option<i64>>(8).unwrap_or(None),
-                    row.get::<_, Option<i64>>(9).unwrap_or(None),
-                    row.get::<_, Option<f64>>(10).unwrap_or(None).unwrap_or(1.0),
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, Option<f64>>(7).unwrap_or(None),
+                    row.get::<_, Option<f64>>(8).unwrap_or(None),
+                    row.get::<_, Option<f64>>(9).unwrap_or(None),
+                    row.get::<_, Option<f64>>(10).unwrap_or(None),
+                    row.get::<_, f64>(11).unwrap_or(0.0),
+                    row.get::<_, i64>(12)?,
+                    row.get::<_, Option<i64>>(13).unwrap_or(None),
+                    row.get::<_, Option<i64>>(14).unwrap_or(None),
+                    row.get::<_, Option<f64>>(15).unwrap_or(None).unwrap_or(1.0),
+                    row.get::<_, Option<i64>>(16).unwrap_or(None),
                 ))
             })
             .map_err(|error| format!("读取 cc-switch proxy_request_logs 失败: {error}"))?;
@@ -340,15 +404,21 @@ fn import_cc_switch_db_if_needed(conn: &mut Connection, cc_db_path: &Path) -> Re
             let (
                 req_id,
                 raw_model,
+                req_model,
                 raw_in,
                 raw_out,
                 raw_cr,
                 raw_cc,
+                in_cost,
+                out_cost,
+                cr_cost,
+                cc_cost,
                 cost,
                 ts,
                 duration_ms,
                 first_token_ms,
                 cost_multiplier,
+                status_code,
             ) = row.map_err(|error| format!("解析 cc-switch 明细行失败: {error}"))?;
             let sid = extract_session_id_from_request_id(&req_id).to_string();
             let model = {
@@ -365,24 +435,30 @@ fn import_cc_switch_db_if_needed(conn: &mut Connection, cc_db_path: &Path) -> Re
             let output = raw_out.max(0) as u64;
             let cache_creation = raw_cc.max(0) as u64;
             let key = make_event_key(&sid, ts, fresh_input, output, cache_read);
-            events_to_insert.push((
+            events_to_insert.push(CcImportRow {
                 key,
                 sid,
                 ts,
                 model,
-                fresh_input,
-                output,
-                cache_read,
-                cache_creation,
-                cost.max(0.0),
-                duration_ms,
-                first_token_ms,
-                if cost_multiplier > 0.0 {
+                request_model: req_model.or(Some(raw_model)),
+                fresh_in: fresh_input,
+                out: output,
+                cr: cache_read,
+                cc: cache_creation,
+                in_cost,
+                out_cost,
+                cr_cost,
+                cc_cost,
+                cost: cost.max(0.0),
+                dur: duration_ms,
+                ttft: first_token_ms,
+                mult: if cost_multiplier > 0.0 {
                     cost_multiplier
                 } else {
                     1.0
                 },
-            ));
+                status_code,
+            });
         }
     }
 
@@ -451,31 +527,44 @@ fn import_cc_switch_db_if_needed(conn: &mut Connection, cc_db_path: &Path) -> Re
         let mut insert_event = tx
             .prepare(
                 "INSERT INTO codex_usage_events
-                 (event_key, source, session_id, timestamp, model, fresh_input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, duration_ms, first_token_ms, cost_multiplier)
-                 VALUES (?1, 'cc_switch', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 (event_key, source, session_id, timestamp, model, request_model, fresh_input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                  input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, cost_usd, duration_ms, first_token_ms, cost_multiplier, status_code)
+                 VALUES (?1, 'cc_switch', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                  ON CONFLICT(event_key) DO UPDATE SET
                    source = 'cc_switch',
+                   request_model = COALESCE(excluded.request_model, codex_usage_events.request_model),
+                   input_cost_usd = COALESCE(excluded.input_cost_usd, codex_usage_events.input_cost_usd),
+                   output_cost_usd = COALESCE(excluded.output_cost_usd, codex_usage_events.output_cost_usd),
+                   cache_read_cost_usd = COALESCE(excluded.cache_read_cost_usd, codex_usage_events.cache_read_cost_usd),
+                   cache_creation_cost_usd = COALESCE(excluded.cache_creation_cost_usd, codex_usage_events.cache_creation_cost_usd),
                    cost_usd = excluded.cost_usd,
                    duration_ms = COALESCE(excluded.duration_ms, codex_usage_events.duration_ms),
                    first_token_ms = COALESCE(excluded.first_token_ms, codex_usage_events.first_token_ms),
-                   cost_multiplier = excluded.cost_multiplier",
+                   cost_multiplier = excluded.cost_multiplier,
+                   status_code = COALESCE(excluded.status_code, codex_usage_events.status_code)",
             )
             .map_err(|error| format!("准备写入明细失败: {error}"))?;
-        for (key, sid, ts, model, fresh_in, out, cr, cc, cost, dur, ttft, mult) in &events_to_insert {
+        for r in &events_to_insert {
             insert_event
                 .execute(params![
-                    key,
-                    sid,
-                    ts,
-                    model,
-                    *fresh_in as i64,
-                    *out as i64,
-                    *cr as i64,
-                    *cc as i64,
-                    cost,
-                    dur,
-                    ttft,
-                    mult,
+                    r.key,
+                    r.sid,
+                    r.ts,
+                    r.model,
+                    r.request_model,
+                    r.fresh_in as i64,
+                    r.out as i64,
+                    r.cr as i64,
+                    r.cc as i64,
+                    r.in_cost,
+                    r.out_cost,
+                    r.cr_cost,
+                    r.cc_cost,
+                    r.cost,
+                    r.dur,
+                    r.ttft,
+                    r.mult,
+                    r.status_code,
                 ])
                 .map_err(|error| format!("写入 cc-switch 明细失败: {error}"))?;
         }
@@ -530,13 +619,23 @@ fn persist_local_events(conn: &mut Connection, events: &[UsageEventInput]) -> Re
         let mut stmt = tx
             .prepare(
                 "INSERT INTO codex_usage_events
-                 (event_key, source, session_id, timestamp, model, fresh_input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, duration_ms, cost_multiplier)
-                 VALUES (?1, 'local_jsonl', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1.0)
+                 (event_key, source, session_id, timestamp, model, request_model, fresh_input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, reasoning_tokens,
+                  input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, cost_usd, duration_ms, cost_multiplier, service_tier, reasoning_effort, cwd)
+                 VALUES (?1, 'local_jsonl', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                  ON CONFLICT(event_key) DO UPDATE SET
-                   model = excluded.model,
-                   cost_usd = excluded.cost_usd,
-                   duration_ms = COALESCE(excluded.duration_ms, codex_usage_events.duration_ms)
-                 WHERE codex_usage_events.source = 'local_jsonl'",
+                   model = CASE WHEN codex_usage_events.source = 'local_jsonl' THEN excluded.model ELSE codex_usage_events.model END,
+                   request_model = COALESCE(codex_usage_events.request_model, excluded.request_model),
+                   reasoning_tokens = COALESCE(excluded.reasoning_tokens, codex_usage_events.reasoning_tokens),
+                   input_cost_usd = CASE WHEN codex_usage_events.source = 'local_jsonl' THEN excluded.input_cost_usd ELSE codex_usage_events.input_cost_usd END,
+                   output_cost_usd = CASE WHEN codex_usage_events.source = 'local_jsonl' THEN excluded.output_cost_usd ELSE codex_usage_events.output_cost_usd END,
+                   cache_read_cost_usd = CASE WHEN codex_usage_events.source = 'local_jsonl' THEN excluded.cache_read_cost_usd ELSE codex_usage_events.cache_read_cost_usd END,
+                   cache_creation_cost_usd = CASE WHEN codex_usage_events.source = 'local_jsonl' THEN excluded.cache_creation_cost_usd ELSE codex_usage_events.cache_creation_cost_usd END,
+                   cost_usd = CASE WHEN codex_usage_events.source = 'local_jsonl' THEN excluded.cost_usd ELSE codex_usage_events.cost_usd END,
+                   cost_multiplier = CASE WHEN codex_usage_events.source = 'local_jsonl' THEN excluded.cost_multiplier ELSE codex_usage_events.cost_multiplier END,
+                   duration_ms = COALESCE(codex_usage_events.duration_ms, excluded.duration_ms),
+                   service_tier = COALESCE(excluded.service_tier, codex_usage_events.service_tier),
+                   reasoning_effort = COALESCE(excluded.reasoning_effort, codex_usage_events.reasoning_effort),
+                   cwd = COALESCE(excluded.cwd, codex_usage_events.cwd)",
             )
             .map_err(|error| format!("准备本地明细写入失败: {error}"))?;
         for ev in events {
@@ -552,12 +651,22 @@ fn persist_local_events(conn: &mut Connection, events: &[UsageEventInput]) -> Re
                 ev.session_id,
                 ev.timestamp,
                 ev.model,
+                ev.request_model,
                 ev.fresh_input_tokens as i64,
                 ev.output_tokens as i64,
                 ev.cache_read_tokens as i64,
                 ev.cache_creation_tokens as i64,
+                ev.reasoning_tokens as i64,
+                ev.input_cost_usd,
+                ev.output_cost_usd,
+                ev.cache_read_cost_usd,
+                ev.cache_creation_cost_usd,
                 ev.cost_usd,
                 ev.duration_ms,
+                ev.cost_multiplier,
+                ev.service_tier,
+                ev.reasoning_effort,
+                ev.cwd,
             ])
             .map_err(|error| format!("写入本地明细失败: {error}"))?;
         }
@@ -582,6 +691,16 @@ pub(crate) struct CodexUsageEventRow {
     pub(crate) duration_ms: Option<i64>,
     pub(crate) first_token_ms: Option<i64>,
     pub(crate) cost_multiplier: f64,
+    pub(crate) request_model: Option<String>,
+    pub(crate) reasoning_tokens: Option<u64>,
+    pub(crate) input_cost_usd: Option<f64>,
+    pub(crate) output_cost_usd: Option<f64>,
+    pub(crate) cache_read_cost_usd: Option<f64>,
+    pub(crate) cache_creation_cost_usd: Option<f64>,
+    pub(crate) status_code: Option<i64>,
+    pub(crate) service_tier: Option<String>,
+    pub(crate) reasoning_effort: Option<String>,
+    pub(crate) cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -634,7 +753,7 @@ pub(crate) fn query_usage_range_detail(
     } else {
         Vec::new()
     };
-    let mut event_dates: HashSet<String> = HashSet::new();
+    let mut event_by_date_model: HashMap<(String, String), MetricsAcc> = HashMap::new();
 
     {
         let mut stmt = conn
@@ -668,11 +787,14 @@ pub(crate) fn query_usage_range_detail(
             let cr = cr.max(0) as u64;
             let cc = cc.max(0) as u64;
             total_acc.add_counts(1, fresh_in, out, cr, cc, cost);
-            let m_acc = models_map.entry(model).or_default();
+            let m_acc = models_map.entry(model.clone()).or_default();
             m_acc.add_counts(1, fresh_in, out, cr, cc, cost);
             m_acc.observe_perf(out, dur, ttft);
             if let Some(d) = local_date_key(ts) {
-                event_dates.insert(d);
+                event_by_date_model
+                    .entry((d, model))
+                    .or_default()
+                    .add_counts(1, fresh_in, out, cr, cc, cost);
             }
             if is_single_day {
                 let hour_idx = ((ts - start_ts) / 3600).clamp(0, 23) as usize;
@@ -707,19 +829,32 @@ pub(crate) fn query_usage_range_detail(
         for row in rows {
             let (date, model, reqs, fresh_in, out, cr, cc, cost) =
                 row.map_err(|error| format!("解析区间日聚合失败: {error}"))?;
-            if event_dates.contains(&date) {
-                continue;
-            }
             let reqs = reqs.max(0) as usize;
             let fresh_in = fresh_in.max(0) as u64;
             let out = out.max(0) as u64;
             let cr = cr.max(0) as u64;
             let cc = cc.max(0) as u64;
-            total_acc.add_counts(reqs, fresh_in, out, cr, cc, cost);
+            let (add_reqs, add_fresh, add_out, add_cr, add_cc, add_cost) =
+                if let Some(ev) = event_by_date_model.get(&(date, model.clone())) {
+                    if reqs <= ev.requests {
+                        continue;
+                    }
+                    (
+                        reqs.saturating_sub(ev.requests),
+                        fresh_in.saturating_sub(ev.fresh_input),
+                        out.saturating_sub(ev.output),
+                        cr.saturating_sub(ev.cache_read),
+                        cc.saturating_sub(ev.cache_creation),
+                        (cost - ev.cost).max(0.0),
+                    )
+                } else {
+                    (reqs, fresh_in, out, cr, cc, cost)
+                };
+            total_acc.add_counts(add_reqs, add_fresh, add_out, add_cr, add_cc, add_cost);
             models_map
                 .entry(model)
                 .or_default()
-                .add_counts(reqs, fresh_in, out, cr, cc, cost);
+                .add_counts(add_reqs, add_fresh, add_out, add_cr, add_cc, add_cost);
         }
     }
 
@@ -781,7 +916,8 @@ pub(crate) fn query_usage_events_page(
             .unwrap_or(0);
         let mut stmt = conn
             .prepare(
-                "SELECT event_key, source, session_id, timestamp, model, fresh_input_tokens, output_tokens, cache_read_tokens, cost_usd, duration_ms, first_token_ms, cost_multiplier
+                "SELECT event_key, source, session_id, timestamp, model, fresh_input_tokens, output_tokens, cache_read_tokens, cost_usd, duration_ms, first_token_ms, cost_multiplier,
+                        request_model, reasoning_tokens, input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, status_code, service_tier, reasoning_effort, cwd
                  FROM codex_usage_events
                  WHERE timestamp >= ?1 AND timestamp <= ?2
                  ORDER BY timestamp DESC
@@ -803,6 +939,16 @@ pub(crate) fn query_usage_events_page(
                     duration_ms: row.get(9)?,
                     first_token_ms: row.get(10)?,
                     cost_multiplier: row.get::<_, Option<f64>>(11).unwrap_or(None).unwrap_or(1.0),
+                    request_model: row.get(12)?,
+                    reasoning_tokens: row.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64),
+                    input_cost_usd: row.get(14)?,
+                    output_cost_usd: row.get(15)?,
+                    cache_read_cost_usd: row.get(16)?,
+                    cache_creation_cost_usd: row.get(17)?,
+                    status_code: row.get(18)?,
+                    service_tier: row.get(19)?,
+                    reasoning_effort: row.get(20)?,
+                    cwd: row.get(21)?,
                 })
             })
             .map_err(|error| format!("查询请求日志失败: {error}"))?;
@@ -817,7 +963,8 @@ pub(crate) fn query_usage_events_page(
             .unwrap_or(0);
         let mut stmt = conn
             .prepare(
-                "SELECT event_key, source, session_id, timestamp, model, fresh_input_tokens, output_tokens, cache_read_tokens, cost_usd, duration_ms, first_token_ms, cost_multiplier
+                "SELECT event_key, source, session_id, timestamp, model, fresh_input_tokens, output_tokens, cache_read_tokens, cost_usd, duration_ms, first_token_ms, cost_multiplier,
+                        request_model, reasoning_tokens, input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, status_code, service_tier, reasoning_effort, cwd
                  FROM codex_usage_events
                  ORDER BY timestamp DESC
                  LIMIT ?1 OFFSET ?2",
@@ -838,6 +985,16 @@ pub(crate) fn query_usage_events_page(
                     duration_ms: row.get(9)?,
                     first_token_ms: row.get(10)?,
                     cost_multiplier: row.get::<_, Option<f64>>(11).unwrap_or(None).unwrap_or(1.0),
+                    request_model: row.get(12)?,
+                    reasoning_tokens: row.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64),
+                    input_cost_usd: row.get(14)?,
+                    output_cost_usd: row.get(15)?,
+                    cache_read_cost_usd: row.get(16)?,
+                    cache_creation_cost_usd: row.get(17)?,
+                    status_code: row.get(18)?,
+                    service_tier: row.get(19)?,
+                    reasoning_effort: row.get(20)?,
+                    cwd: row.get(21)?,
                 })
             })
             .map_err(|error| format!("查询请求日志失败: {error}"))?;
@@ -911,7 +1068,7 @@ fn aggregate_usage_from_conn(
     let mut hourly_24h_acc: Vec<MetricsAcc> = vec![MetricsAcc::default(); 24];
     let current_hour_start = now - now.rem_euclid(3600);
     let rolling_start = current_hour_start.saturating_sub(23 * 3600);
-    let mut event_dates: HashSet<String> = HashSet::new();
+    let mut event_by_date_model: HashMap<(String, String), MetricsAcc> = HashMap::new();
 
     {
         let mut stmt = conn
@@ -976,7 +1133,10 @@ fn aggregate_usage_from_conn(
                 m_acc.observe_perf(out, dur, ttft);
             }
             if let Some(date) = local_date_key(ts) {
-                event_dates.insert(date.clone());
+                event_by_date_model
+                    .entry((date.clone(), model))
+                    .or_default()
+                    .add_counts(1, fresh_in, out, cr, cc, cost);
                 daily
                     .entry(date)
                     .or_default()
@@ -1019,24 +1179,83 @@ fn aggregate_usage_from_conn(
         for row in rows {
             let (date, model, reqs, fresh_in, out, cr, cc, cost) =
                 row.map_err(|error| format!("解析本地日聚合失败: {error}"))?;
-            if event_dates.contains(&date) {
-                continue;
-            }
             let reqs = reqs.max(0) as usize;
             let fresh_in = fresh_in.max(0) as u64;
             let out = out.max(0) as u64;
             let cr = cr.max(0) as u64;
             let cc = cc.max(0) as u64;
-            // 历史日聚合并入全量窗口（index = 5: "all"）和每日趋势
-            range_totals[5].add_counts(reqs, fresh_in, out, cr, cc, cost);
-            range_models[5]
-                .entry(model)
-                .or_default()
-                .add_counts(reqs, fresh_in, out, cr, cc, cost);
-            daily
-                .entry(date)
-                .or_default()
-                .add_counts(reqs, fresh_in, out, cr, cc, cost);
+            let (add_reqs, add_fresh, add_out, add_cr, add_cc, add_cost) =
+                if let Some(ev) = event_by_date_model.get(&(date.clone(), model.clone())) {
+                    if reqs <= ev.requests {
+                        continue;
+                    }
+                    (
+                        reqs.saturating_sub(ev.requests),
+                        fresh_in.saturating_sub(ev.fresh_input),
+                        out.saturating_sub(ev.output),
+                        cr.saturating_sub(ev.cache_read),
+                        cc.saturating_sub(ev.cache_creation),
+                        (cost - ev.cost).max(0.0),
+                    )
+                } else {
+                    (reqs, fresh_in, out, cr, cc, cost)
+                };
+
+            let day_end_ts = date_range_to_epoch(&date, &date).map(|(_, end)| end);
+            let total_input = add_fresh.saturating_add(add_cr);
+            let totals = CodexTokenTotals {
+                input_tokens: total_input,
+                cached_input_tokens: add_cr,
+                output_tokens: add_out,
+                reasoning_output_tokens: 0,
+                total_tokens: total_input.saturating_add(add_out),
+            };
+            if let Some(end_ts) = day_end_ts {
+                if end_ts >= last_24h_start {
+                    summary.last_24h.add(&totals);
+                }
+                if end_ts >= last_3d_start {
+                    summary.last_3d.add(&totals);
+                }
+                if end_ts >= last_7d_start {
+                    summary.last_7d.add(&totals);
+                }
+                if end_ts >= last_30d_start {
+                    summary.last_30d.add(&totals);
+                }
+            }
+            for (i, start) in range_starts.iter().enumerate() {
+                if let Some(start) = start {
+                    match day_end_ts {
+                        Some(end_ts) if end_ts >= *start => {}
+                        _ => continue,
+                    }
+                }
+                range_totals[i].add_counts(
+                    add_reqs,
+                    add_fresh,
+                    add_out,
+                    add_cr,
+                    add_cc,
+                    add_cost,
+                );
+                range_models[i].entry(model.clone()).or_default().add_counts(
+                    add_reqs,
+                    add_fresh,
+                    add_out,
+                    add_cr,
+                    add_cc,
+                    add_cost,
+                );
+            }
+            daily.entry(date).or_default().add_counts(
+                add_reqs,
+                add_fresh,
+                add_out,
+                add_cr,
+                add_cc,
+                add_cost,
+            );
         }
     }
 
@@ -1139,16 +1358,22 @@ mod tests {
                     request_id TEXT PRIMARY KEY,
                     app_type TEXT NOT NULL,
                     model TEXT NOT NULL,
+                    request_model TEXT,
                     input_tokens INTEGER NOT NULL,
                     output_tokens INTEGER NOT NULL,
                     cache_read_tokens INTEGER NOT NULL,
                     cache_creation_tokens INTEGER NOT NULL,
+                    input_cost_usd TEXT,
+                    output_cost_usd TEXT,
+                    cache_read_cost_usd TEXT,
+                    cache_creation_cost_usd TEXT,
                     total_cost_usd TEXT NOT NULL,
                     created_at INTEGER NOT NULL,
                     duration_ms INTEGER,
                     latency_ms INTEGER,
                     first_token_ms INTEGER,
-                    cost_multiplier TEXT
+                    cost_multiplier TEXT,
+                    status_code INTEGER
                 );
                 CREATE TABLE usage_daily_rollups (
                     date TEXT NOT NULL,
@@ -1169,9 +1394,9 @@ mod tests {
             // 与 local_events 重叠的一条 + 一条已删日志的历史明细
             cc.execute(
                 "INSERT INTO proxy_request_logs VALUES
-                 ('codex_session:thread-v1:sid-1:1', 'codex', 'gpt-6-luna', 1000, 100, 800, 0, '0.01', 1797200000, 1000, NULL, 200, '1'),
-                 ('codex_session:thread-v1:sid-old:1', 'codex', 'gpt-6.2-sol', 2000, 200, 1500, 0, '0.05', 1797150000, NULL, 2000, 300, '2'),
-                 ('agy:1', 'agy', 'claude-sonnet', 99999, 9999, 0, 0, '9.99', 1797200000, NULL, NULL, NULL, '1')",
+                 ('codex_session:thread-v1:sid-1:1', 'codex', 'gpt-6-luna', 'gpt-6-luna', 1000, 100, 800, 0, '0.002', '0.005', '0.003', '0', '0.01', 1797200000, 1000, NULL, 200, '1', 200),
+                 ('codex_session:thread-v1:sid-old:1', 'codex', 'gpt-6.2-sol', 'gpt-6.2-sol', 2000, 200, 1500, 0, '0.01', '0.01', '0.005', '0', '0.05', 1797150000, NULL, 2000, 300, '2', 200),
+                 ('agy:1', 'agy', 'claude-sonnet', 'claude-sonnet', 99999, 9999, 0, 0, '1', '1', '0', '0', '9.99', 1797200000, NULL, NULL, NULL, '1', 200)",
                 [],
             )
             .expect("insert proxy logs");
@@ -1189,12 +1414,22 @@ mod tests {
             session_id: "sid-1".to_string(),
             timestamp: 1797200000,
             model: "gpt-6-luna".to_string(),
+            request_model: Some("gpt-6-luna".to_string()),
             fresh_input_tokens: 200,
             output_tokens: 100,
             cache_read_tokens: 800,
             cache_creation_tokens: 0,
+            reasoning_tokens: 20,
+            input_cost_usd: Some(0.002),
+            output_cost_usd: Some(0.005),
+            cache_read_cost_usd: Some(0.003),
+            cache_creation_cost_usd: Some(0.0),
             cost_usd: 0.01,
             duration_ms: Some(1000),
+            cost_multiplier: 1.0,
+            service_tier: Some("default".to_string()),
+            reasoning_effort: Some("high".to_string()),
+            cwd: Some("E:\\app".to_string()),
         }];
 
         let summary = sync_and_aggregate_codex_usage(

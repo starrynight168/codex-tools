@@ -23,19 +23,44 @@ pub(crate) fn round_cost(value: f64) -> f64 {
     (value * 1_000_000.0).round() / 1_000_000.0
 }
 
+pub(crate) struct CostBreakdown {
+    pub(crate) input_cost_usd: f64,
+    pub(crate) output_cost_usd: f64,
+    pub(crate) cache_read_cost_usd: f64,
+    pub(crate) cache_creation_cost_usd: f64,
+    pub(crate) total_cost_usd: f64,
+}
+
+pub(crate) fn estimate_token_cost_breakdown_usd(
+    model: &str,
+    event_timestamp: i64,
+    usage: &CodexTokenTotals,
+    multiplier: f64,
+) -> CostBreakdown {
+    let rate = pricing_rate_for_model_at(model, event_timestamp);
+    let cached_input = usage.cached_input_tokens.min(usage.input_tokens);
+    let uncached_input = usage.input_tokens.saturating_sub(cached_input);
+    let input_cost = round_cost((uncached_input as f64 * rate.input_per_million) / 1_000_000.0);
+    let cache_read_cost =
+        round_cost((cached_input as f64 * rate.cached_input_per_million) / 1_000_000.0);
+    let output_cost =
+        round_cost((usage.output_tokens as f64 * rate.output_per_million) / 1_000_000.0);
+    let total_cost = round_cost((input_cost + cache_read_cost + output_cost) * multiplier);
+    CostBreakdown {
+        input_cost_usd: input_cost,
+        output_cost_usd: output_cost,
+        cache_read_cost_usd: cache_read_cost,
+        cache_creation_cost_usd: 0.0,
+        total_cost_usd: total_cost,
+    }
+}
+
 pub(super) fn estimate_token_cost_usd(
     model: &str,
     event_timestamp: i64,
     usage: &CodexTokenTotals,
 ) -> f64 {
-    let rate = pricing_rate_for_model_at(model, event_timestamp);
-    let cached_input = usage.cached_input_tokens.min(usage.input_tokens);
-    let uncached_input = usage.input_tokens.saturating_sub(cached_input);
-    let cost = (uncached_input as f64 * rate.input_per_million
-        + cached_input as f64 * rate.cached_input_per_million
-        + usage.output_tokens as f64 * rate.output_per_million)
-        / 1_000_000.0;
-    round_cost(cost)
+    estimate_token_cost_breakdown_usd(model, event_timestamp, usage, 1.0).total_cost_usd
 }
 
 fn matches_model_prefix(normalized: &str, prefixes: &[&str]) -> bool {

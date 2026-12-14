@@ -308,8 +308,36 @@ export function RequestLogsTable({
                 </div>
                 <div>
                   <span>{t("模型", "Model")}</span>
-                  <b>{selected.model}</b>
+                  <b>
+                    {selected.requestModel && selected.requestModel !== selected.model
+                      ? `${selected.model} (${selected.requestModel})`
+                      : selected.model}
+                  </b>
                 </div>
+                {selected.cwd ? (
+                  <div>
+                    <span>{t("项目路径", "Project")}</span>
+                    <b title={selected.cwd}>
+                      {selected.cwd.split(/[\\/]/).filter(Boolean).pop() ?? selected.cwd}
+                    </b>
+                  </div>
+                ) : null}
+                {selected.serviceTier || selected.reasoningEffort ? (
+                  <div>
+                    <span>{t("档位 / 推理", "Tier / Effort")}</span>
+                    <b>
+                      {[selected.serviceTier, selected.reasoningEffort]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </b>
+                  </div>
+                ) : null}
+                {selected.statusCode != null ? (
+                  <div>
+                    <span>{t("状态码", "Status")}</span>
+                    <b>{selected.statusCode}</b>
+                  </div>
+                ) : null}
                 <div>
                   <span>{t("会话 / 请求 Key", "Session / Key")}</span>
                   <b style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
@@ -346,7 +374,12 @@ export function RequestLogsTable({
                 </div>
                 <div>
                   <span>{t("输出", "Output")}</span>
-                  <b>{new Intl.NumberFormat(locale).format(selected.outputTokens)}</b>
+                  <b>
+                    {new Intl.NumberFormat(locale).format(selected.outputTokens)}
+                    {selected.reasoningTokens && selected.reasoningTokens > 0
+                      ? ` (${t("含推理", "incl. reasoning")}: ${new Intl.NumberFormat(locale).format(selected.reasoningTokens)})`
+                      : ""}
+                  </b>
                 </div>
                 <div>
                   <span>{t("缓存命中", "Cache read")}</span>
@@ -363,9 +396,19 @@ export function RequestLogsTable({
               <div className="analyticsUsageDetailBox">
                 {(() => {
                   const rates = estimateUnitRates(selected.model);
-                  const inCost = (selected.freshInputTokens * rates.input) / 1_000_000;
-                  const outCost = (selected.outputTokens * rates.output) / 1_000_000;
-                  const crCost = (selected.cacheReadTokens * rates.cached) / 1_000_000;
+                  const inCost =
+                    selected.inputCostUsd != null
+                      ? selected.inputCostUsd
+                      : (selected.freshInputTokens * rates.input) / 1_000_000;
+                  const outCost =
+                    selected.outputCostUsd != null
+                      ? selected.outputCostUsd
+                      : (selected.outputTokens * rates.output) / 1_000_000;
+                  const crCost =
+                    selected.cacheReadCostUsd != null
+                      ? selected.cacheReadCostUsd
+                      : (selected.cacheReadTokens * rates.cached) / 1_000_000;
+                  const ccCost = selected.cacheCreationCostUsd ?? 0;
                   return (
                     <>
                       <div>
@@ -382,7 +425,7 @@ export function RequestLogsTable({
                       </div>
                       <div>
                         <span>{t("缓存写入", "Cache creation")}</span>
-                        <b>$0.0000</b>
+                        <b>${ccCost.toFixed(4)}</b>
                       </div>
                       <div>
                         <span>{t("成本倍率", "Multiplier")}</span>

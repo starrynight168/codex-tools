@@ -282,6 +282,10 @@ struct ParsedTokenEvent {
     total: Option<CodexTokenTotals>,
     /// 该 token 事件发生时正在使用的模型（取自 turn_context / thread_settings_applied）。
     model: Option<String>,
+    /// 该 token 事件发生时的 service_tier（如 default / priority）。
+    service_tier: Option<String>,
+    /// 该 token 事件发生时的推理强度（如 xhigh / high / medium）。
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -495,6 +499,47 @@ fn codex_home_dir() -> Result<PathBuf, String> {
         }
     }
     app_paths::codex_dir()
+}
+
+fn extract_service_tier_from_value(root: &Value) -> Option<String> {
+    root.get("payload")
+        .and_then(|p| {
+            p.get("service_tier")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    p.get("thread_settings")
+                        .and_then(|s| s.get("service_tier"))
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| {
+                    p.get("settings")
+                        .and_then(|s| s.get("service_tier"))
+                        .and_then(Value::as_str)
+                })
+        })
+        .or_else(|| root.get("service_tier").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+fn extract_reasoning_effort_from_value(root: &Value) -> Option<String> {
+    root.get("payload")
+        .and_then(|p| {
+            p.get("effort")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    p.get("thread_settings")
+                        .and_then(|s| s.get("reasoning_effort"))
+                        .and_then(Value::as_str)
+                })
+        })
+        .map(str::to_string)
+}
+
+fn service_tier_cost_multiplier(tier: Option<&str>) -> f64 {
+    match tier.map(str::to_ascii_lowercase).as_deref() {
+        Some("priority") | Some("fast") => 2.0,
+        _ => 1.0,
+    }
 }
 
 /// 从一条 JSON 记录里取当前模型（turn_context / thread_settings_applied 等）。
@@ -751,17 +796,35 @@ fn build_codex_token_usage_snapshot_with_events(
                 .map(normalize_codex_model)
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| "unknown".to_string());
-            let cost = estimate_token_cost_usd(&model, event.timestamp, &event.total);
+            let raw_model = event.model.clone().unwrap_or_else(|| model.clone());
+            let cost_multiplier = service_tier_cost_multiplier(event.service_tier.as_deref());
+            let breakdown = pricing::estimate_token_cost_breakdown_usd(
+                &model,
+                event.timestamp,
+                &event.total,
+                cost_multiplier,
+            );
+            let cost = breakdown.total_cost_usd;
             local_events.push(crate::usage_db::UsageEventInput {
                 session_id: session.session_id.clone(),
                 timestamp: event.timestamp,
                 model: model.clone(),
+                request_model: Some(raw_model),
                 fresh_input_tokens: fresh_input,
                 output_tokens: output,
                 cache_read_tokens: cache_read,
                 cache_creation_tokens: cache_creation,
+                reasoning_tokens: event.total.reasoning_output_tokens,
+                input_cost_usd: Some(breakdown.input_cost_usd),
+                output_cost_usd: Some(breakdown.output_cost_usd),
+                cache_read_cost_usd: Some(breakdown.cache_read_cost_usd),
+                cache_creation_cost_usd: Some(breakdown.cache_creation_cost_usd),
                 cost_usd: cost,
                 duration_ms: event.duration_ms,
+                cost_multiplier,
+                service_tier: event.service_tier.clone(),
+                reasoning_effort: event.reasoning_effort.clone(),
+                cwd: session.cwd.clone(),
             });
 
             for (i, start) in range_starts.iter().enumerate() {
@@ -840,6 +903,8 @@ struct ConfirmedTokenDelta {
     duration_ms: Option<i64>,
     total: CodexTokenTotals,
     model: Option<String>,
+    service_tier: Option<String>,
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -894,6 +959,8 @@ fn derive_confirmed_token_deltas(
             duration_ms: event.duration_ms,
             total: delta,
             model: event.model.clone(),
+            service_tier: event.service_tier.clone(),
+            reasoning_effort: event.reasoning_effort.clone(),
         });
     }
     result
@@ -1499,6 +1566,7 @@ struct ParsedTokenSessionFile {
     parent_session_id: Option<String>,
     parent_thread_id: Option<String>,
     creator_account_id: Option<String>,
+    cwd: Option<String>,
     identity_trusted: bool,
     header_checked: bool,
     record_hashes: Vec<u64>,
@@ -2131,6 +2199,7 @@ fn parse_token_session_file(path: &Path) -> Result<CachedTokenUsageFile, String>
         parent_session_id: None,
         parent_thread_id: None,
         creator_account_id: None,
+        cwd: None,
         identity_trusted: false,
         header_checked: false,
         record_hashes: Vec::new(),
@@ -2207,6 +2276,8 @@ fn parse_token_session_lines<R: BufRead>(
     parsed: &mut ParsedTokenSessionFile,
 ) -> Result<(), String> {
     let mut current_model: Option<String> = None;
+    let mut current_service_tier: Option<String> = None;
+    let mut current_reasoning_effort: Option<String> = None;
     loop {
         let mut line = String::new();
         let read = reader
@@ -2232,6 +2303,12 @@ fn parse_token_session_lines<R: BufRead>(
                 if let Some(model) = extract_model_from_value(&root) {
                     current_model = Some(model);
                 }
+                if let Some(tier) = extract_service_tier_from_value(&root) {
+                    current_service_tier = Some(tier);
+                }
+                if let Some(effort) = extract_reasoning_effort_from_value(&root) {
+                    current_reasoning_effort = Some(effort);
+                }
             }
         }
 
@@ -2256,6 +2333,15 @@ fn parse_token_session_lines<R: BufRead>(
                 parsed.parent_session_id = metadata.forked_from_id;
                 parsed.parent_thread_id = metadata.parent_thread_id;
                 parsed.creator_account_id = metadata.creator_account_id;
+                if parsed.cwd.is_none() {
+                    if let Ok(root) = serde_json::from_str::<Value>(&line) {
+                        parsed.cwd = root
+                            .get("payload")
+                            .and_then(|p| p.get("cwd"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                    }
+                }
                 parsed.response_boundary_ms = line_timestamp_ms(&line);
             }
             continue;
@@ -2272,6 +2358,8 @@ fn parse_token_session_lines<R: BufRead>(
                 parsed.response_boundary_ms = Some(timestamp_ms);
             }
             event.model = current_model.clone();
+            event.service_tier = current_service_tier.clone();
+            event.reasoning_effort = current_reasoning_effort.clone();
             parsed.events.push(event);
         }
     }
@@ -2627,6 +2715,8 @@ fn parse_token_event_root(
         last,
         total,
         model: None,
+        service_tier: None,
+        reasoning_effort: None,
     })
 }
 

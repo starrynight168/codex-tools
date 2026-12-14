@@ -123,6 +123,16 @@ export type CodexUsageEventRow = {
   durationMs?: number | null;
   firstTokenMs?: number | null;
   costMultiplier?: number;
+  requestModel?: string | null;
+  reasoningTokens?: number | null;
+  inputCostUsd?: number | null;
+  outputCostUsd?: number | null;
+  cacheReadCostUsd?: number | null;
+  cacheCreationCostUsd?: number | null;
+  statusCode?: number | null;
+  serviceTier?: string | null;
+  reasoningEffort?: string | null;
+  cwd?: string | null;
 };
 
 export type CodexUsageEventsPage = {
