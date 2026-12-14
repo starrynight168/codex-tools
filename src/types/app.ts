@@ -59,6 +59,46 @@ export type CodexAccountTokenUsage = {
   latestOutputTps: number | null;
 };
 
+/** cc-switch 口径的单窗口用量指标。 */
+export type CodexUsageMetrics = {
+  requests: number;
+  freshInputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  realTotalTokens: number;
+  cacheHitRate: number;
+  totalCostUsd: number;
+};
+
+export type CodexUsageRanges = {
+  today: CodexUsageMetrics;
+  last24h: CodexUsageMetrics;
+  last7d: CodexUsageMetrics;
+  last14d: CodexUsageMetrics;
+  last30d: CodexUsageMetrics;
+  allTime: CodexUsageMetrics;
+};
+
+export type CodexModelUsage = {
+  model: string;
+  requests: number;
+  freshInputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  realTotalTokens: number;
+  cacheHitRate: number;
+  totalCostUsd: number;
+};
+
+export type CodexDailyUsage = {
+  date: string;
+  requests: number;
+  realTotalTokens: number;
+  totalCostUsd: number;
+};
+
 export type CodexTokenUsageSnapshot = {
   updatedAt: number;
   sourcePathCount: number;
@@ -73,6 +113,12 @@ export type CodexTokenUsageSnapshot = {
   latestSession: CodexTokenSessionUsage | null;
   /** Older backends omit per-account attribution. */
   accounts?: CodexAccountTokenUsage[];
+  /** cc-switch 口径的窗口指标（真实消耗 / 缓存命中率 / 费用 / 请求数）。 */
+  ranges?: CodexUsageRanges;
+  /** 每个窗口按模型分组的指标，键为 today/last24h/last7d/last14d/last30d/all。 */
+  modelsByRange?: Record<string, CodexModelUsage[]>;
+  /** 按本地日期聚合的每日趋势。 */
+  dailyTrend?: CodexDailyUsage[];
 };
 
 export type CodexBudgetAlert = "none" | "ok" | "warning" | "danger";

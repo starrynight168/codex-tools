@@ -84,6 +84,62 @@ pub(crate) struct CodexTokenUsageSnapshot {
     pub(crate) last_30d: CodexTokenTotals,
     pub(crate) latest_session: Option<CodexTokenSessionUsage>,
     pub(crate) accounts: Vec<CodexAccountTokenUsage>,
+    /// cc-switch 口径的窗口指标（真实消耗 Tokens / 缓存命中率 / 费用 / 请求数）。
+    pub(crate) ranges: CodexUsageRanges,
+    /// 每个窗口按模型分组的指标，键为窗口名（today/last24h/last7d/last14d/last30d/all）。
+    pub(crate) models_by_range: BTreeMap<String, Vec<CodexModelUsage>>,
+    /// 按本地日期聚合的每日趋势。
+    pub(crate) daily_trend: Vec<CodexDailyUsage>,
+}
+
+/// 单个时间窗口的用量指标，字段口径与 cc-switch 用量面板一致：
+/// `真实消耗 = 新增输入 + 输出 + 缓存写入 + 缓存命中`，
+/// `缓存命中率 = 缓存命中 / (新增输入 + 缓存写入 + 缓存命中)`。
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodexUsageMetrics {
+    pub(crate) requests: usize,
+    pub(crate) fresh_input_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) cache_read_tokens: u64,
+    pub(crate) cache_creation_tokens: u64,
+    pub(crate) real_total_tokens: u64,
+    pub(crate) cache_hit_rate: f64,
+    pub(crate) total_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodexUsageRanges {
+    pub(crate) today: CodexUsageMetrics,
+    pub(crate) last24h: CodexUsageMetrics,
+    pub(crate) last7d: CodexUsageMetrics,
+    pub(crate) last14d: CodexUsageMetrics,
+    pub(crate) last30d: CodexUsageMetrics,
+    pub(crate) all_time: CodexUsageMetrics,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodexModelUsage {
+    pub(crate) model: String,
+    pub(crate) requests: usize,
+    pub(crate) fresh_input_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) cache_read_tokens: u64,
+    pub(crate) cache_creation_tokens: u64,
+    pub(crate) real_total_tokens: u64,
+    pub(crate) cache_hit_rate: f64,
+    pub(crate) total_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodexDailyUsage {
+    pub(crate) date: String,
+    pub(crate) requests: usize,
+    pub(crate) real_total_tokens: u64,
+    pub(crate) total_cost_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -207,6 +263,8 @@ struct ParsedTokenEvent {
     duration_ms: Option<i64>,
     last: Option<CodexTokenTotals>,
     total: Option<CodexTokenTotals>,
+    /// 该 token 事件发生时正在使用的模型（取自 turn_context / thread_settings_applied）。
+    model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,7 +339,7 @@ struct ParsedSession {
 }
 
 pub(crate) fn collect_codex_token_usage_snapshot() -> Result<CodexTokenUsageSnapshot, String> {
-    let codex_dir = app_paths::codex_dir()?;
+    let codex_dir = codex_home_dir()?;
     let roots = [
         codex_dir.join("sessions"),
         codex_dir.join("archived_sessions"),
@@ -375,12 +433,183 @@ fn scan_codex_token_usage_roots_with_cache(
     build_codex_token_usage_snapshot(&parsed_files, now, source_path_count, failed_path_count)
 }
 
+/// 解析 Codex 会话主目录：优先 `CODEX_HOME`，否则回落 `~/.codex`（与 cc-switch 一致）。
+fn codex_home_dir() -> Result<PathBuf, String> {
+    if let Ok(value) = std::env::var("CODEX_HOME") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    app_paths::codex_dir()
+}
+
+/// 从一条 JSON 记录里取当前模型（turn_context / thread_settings_applied 等）。
+fn extract_model_from_value(root: &Value) -> Option<String> {
+    root.get("payload")
+        .and_then(|p| {
+            p.get("model")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    p.get("info")
+                        .and_then(|i| i.get("model"))
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| {
+                    p.get("settings")
+                        .and_then(|s| s.get("model"))
+                        .and_then(Value::as_str)
+                })
+        })
+        .or_else(|| root.get("model").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+/// 与 cc-switch 一致的模型名归一化：小写、去 `provider/` 前缀、去日期/版本后缀。
+fn normalize_codex_model(raw: &str) -> String {
+    let mut name = raw.to_lowercase();
+    if let Some(pos) = name.rfind('/') {
+        name = name[pos + 1..].to_string();
+    }
+    if name.len() > 11 && name.is_char_boundary(name.len() - 11) {
+        let suffix = &name[name.len() - 11..];
+        if suffix.is_ascii()
+            && suffix.as_bytes()[0] == b'-'
+            && suffix[1..5].chars().all(|c| c.is_ascii_digit())
+            && suffix.as_bytes()[5] == b'-'
+            && suffix[6..8].chars().all(|c| c.is_ascii_digit())
+            && suffix.as_bytes()[8] == b'-'
+            && suffix[9..11].chars().all(|c| c.is_ascii_digit())
+        {
+            name.truncate(name.len() - 11);
+        }
+    }
+    if name.len() > 9 {
+        let parts: Vec<&str> = name.rsplitn(2, '-').collect();
+        if parts.len() == 2 {
+            if let Some(suffix) = parts.first() {
+                if suffix.len() == 8 && suffix.chars().all(|c| c.is_ascii_digit()) {
+                    name = parts[1].to_string();
+                }
+            }
+        }
+    }
+    name
+}
+
+/// 本地时区当天 0 点的时间戳（秒）。
+fn local_midnight_epoch(now: i64) -> i64 {
+    use chrono::{Local, TimeZone};
+    if let Some(dt) = Local.timestamp_opt(now, 0).single() {
+        if let Some(start) = dt.date_naive().and_hms_opt(0, 0, 0) {
+            if let Some(local) = Local.from_local_datetime(&start).earliest() {
+                return local.timestamp();
+            }
+        }
+    }
+    now - now.rem_euclid(DAY_SECONDS)
+}
+
+/// 时间戳对应的本地日期字符串（YYYY-MM-DD）。
+fn local_date_key(ts: i64) -> Option<String> {
+    use chrono::{Local, TimeZone};
+    Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+}
+
+/// 单窗口/单模型的累加器。
+#[derive(Debug, Clone, Default)]
+struct MetricsAcc {
+    requests: usize,
+    fresh_input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_creation: u64,
+    cost: f64,
+}
+
+impl MetricsAcc {
+    fn add(
+        &mut self,
+        fresh_input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_creation: u64,
+        cost: f64,
+    ) {
+        self.requests += 1;
+        self.fresh_input = self.fresh_input.saturating_add(fresh_input);
+        self.output = self.output.saturating_add(output);
+        self.cache_read = self.cache_read.saturating_add(cache_read);
+        self.cache_creation = self.cache_creation.saturating_add(cache_creation);
+        self.cost += cost;
+    }
+
+    fn into_metrics(self) -> CodexUsageMetrics {
+        let real_total = self
+            .fresh_input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_creation)
+            .saturating_add(self.cache_read);
+        let denom = self
+            .fresh_input
+            .saturating_add(self.cache_creation)
+            .saturating_add(self.cache_read);
+        let cache_hit_rate = if denom > 0 {
+            self.cache_read as f64 / denom as f64
+        } else {
+            0.0
+        };
+        CodexUsageMetrics {
+            requests: self.requests,
+            fresh_input_tokens: self.fresh_input,
+            output_tokens: self.output,
+            cache_read_tokens: self.cache_read,
+            cache_creation_tokens: self.cache_creation,
+            real_total_tokens: real_total,
+            cache_hit_rate,
+            total_cost_usd: round_cost(self.cost),
+        }
+    }
+
+    fn into_model_usage(&self, model: &str) -> CodexModelUsage {
+        let m = self.clone().into_metrics();
+        CodexModelUsage {
+            model: model.to_string(),
+            requests: m.requests,
+            fresh_input_tokens: m.fresh_input_tokens,
+            output_tokens: m.output_tokens,
+            cache_read_tokens: m.cache_read_tokens,
+            cache_creation_tokens: m.cache_creation_tokens,
+            real_total_tokens: m.real_total_tokens,
+            cache_hit_rate: m.cache_hit_rate,
+            total_cost_usd: m.total_cost_usd,
+        }
+    }
+}
+
 fn build_codex_token_usage_snapshot(
     files: &[&ParsedTokenSessionFile],
     now: i64,
     source_path_count: usize,
     failed_path_count: usize,
 ) -> CodexTokenUsageSnapshot {
+    const RANGE_KEYS: [&str; 6] = ["today", "last24h", "last7d", "last14d", "last30d", "all"];
+    let today_start = local_midnight_epoch(now);
+    let range_starts: [Option<i64>; 6] = [
+        Some(today_start),
+        Some(now.saturating_sub(DAY_SECONDS)),
+        Some(now.saturating_sub(7 * DAY_SECONDS)),
+        Some(now.saturating_sub(14 * DAY_SECONDS)),
+        Some(now.saturating_sub(30 * DAY_SECONDS)),
+        None,
+    ];
+    let mut range_totals: Vec<MetricsAcc> = vec![MetricsAcc::default(); 6];
+    let mut range_models: Vec<HashMap<String, MetricsAcc>> = vec![HashMap::new(); 6];
+    let mut daily: BTreeMap<String, MetricsAcc> = BTreeMap::new();
+
     let mut snapshot = CodexTokenUsageSnapshot {
         updated_at: now,
         source_path_count,
@@ -394,6 +623,9 @@ fn build_codex_token_usage_snapshot(
         last_30d: CodexTokenTotals::default(),
         latest_session: None,
         accounts: Vec::new(),
+        ranges: CodexUsageRanges::default(),
+        models_by_range: BTreeMap::new(),
+        daily_trend: Vec::new(),
     };
     let mut accounts: HashMap<String, CodexAccountTokenUsage> = HashMap::new();
 
@@ -445,6 +677,41 @@ fn build_codex_token_usage_snapshot(
             if event.timestamp >= last_30d_start {
                 snapshot.last_30d.add(&event.total);
             }
+
+            // cc-switch 口径：Codex 的 input 含缓存，cache_read=cached，cache_creation=0；
+            // 真实消耗 = 新增输入 + 输出 + 缓存命中（cache_creation 视为 0）。
+            let input = event.total.input_tokens;
+            let cached = event.total.cached_input_tokens.min(input);
+            let fresh_input = input.saturating_sub(cached);
+            let output = event.total.output_tokens;
+            let cache_read = cached;
+            let cache_creation = 0u64;
+            let model = event
+                .model
+                .as_deref()
+                .map(normalize_codex_model)
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
+            let cost = estimate_token_cost_usd(&model, event.timestamp, &event.total);
+
+            for (i, start) in range_starts.iter().enumerate() {
+                if let Some(start) = start {
+                    if event.timestamp < *start {
+                        continue;
+                    }
+                }
+                range_totals[i].add(fresh_input, output, cache_read, cache_creation, cost);
+                range_models[i]
+                    .entry(model.clone())
+                    .or_default()
+                    .add(fresh_input, output, cache_read, cache_creation, cost);
+            }
+            if let Some(date) = local_date_key(event.timestamp) {
+                daily
+                    .entry(date)
+                    .or_default()
+                    .add(fresh_input, output, cache_read, cache_creation, cost);
+            }
         }
 
         if let Some(latest_session) = latest_confirmed_token_session(&delta_result.events) {
@@ -459,6 +726,40 @@ fn build_codex_token_usage_snapshot(
         }
     }
 
+    let mut totals_iter = range_totals.into_iter();
+    snapshot.ranges = CodexUsageRanges {
+        today: totals_iter.next().unwrap_or_default().into_metrics(),
+        last24h: totals_iter.next().unwrap_or_default().into_metrics(),
+        last7d: totals_iter.next().unwrap_or_default().into_metrics(),
+        last14d: totals_iter.next().unwrap_or_default().into_metrics(),
+        last30d: totals_iter.next().unwrap_or_default().into_metrics(),
+        all_time: totals_iter.next().unwrap_or_default().into_metrics(),
+    };
+    for (key, map) in RANGE_KEYS.iter().zip(range_models.into_iter()) {
+        let mut list: Vec<CodexModelUsage> = map
+            .iter()
+            .map(|(model, acc)| acc.into_model_usage(model))
+            .collect();
+        list.sort_by(|a, b| {
+            b.real_total_tokens
+                .cmp(&a.real_total_tokens)
+                .then_with(|| a.model.cmp(&b.model))
+        });
+        snapshot.models_by_range.insert((*key).to_string(), list);
+    }
+    snapshot.daily_trend = daily
+        .into_iter()
+        .map(|(date, acc)| {
+            let m = acc.into_metrics();
+            CodexDailyUsage {
+                date,
+                requests: m.requests,
+                real_total_tokens: m.real_total_tokens,
+                total_cost_usd: m.total_cost_usd,
+            }
+        })
+        .collect();
+
     snapshot.accounts = finish_accounts(accounts);
     snapshot
 }
@@ -468,6 +769,7 @@ struct ConfirmedTokenDelta {
     timestamp: i64,
     duration_ms: Option<i64>,
     total: CodexTokenTotals,
+    model: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -521,6 +823,7 @@ fn derive_confirmed_token_deltas(
             timestamp: event.timestamp,
             duration_ms: event.duration_ms,
             total: delta,
+            model: event.model.clone(),
         });
     }
     result
@@ -1806,6 +2109,7 @@ fn parse_token_session_lines<R: BufRead>(
     reader: &mut R,
     parsed: &mut ParsedTokenSessionFile,
 ) -> Result<(), String> {
+    let mut current_model: Option<String> = None;
     loop {
         let mut line = String::new();
         let read = reader
@@ -1823,6 +2127,16 @@ fn parse_token_session_lines<R: BufRead>(
         }
         let record_index = parsed.record_hashes.len();
         parsed.record_hashes.push(fast_record_hash(&line));
+
+        // 追踪当前模型：turn_context / thread_settings_applied 事件里带 model 字段，
+        // 后续 token_count 事件沿用该模型（与 cc-switch 的取法一致）。
+        if line.contains("\"turn_context\"") || line.contains("\"thread_settings_applied\"") {
+            if let Ok(root) = serde_json::from_str::<Value>(&line) {
+                if let Some(model) = extract_model_from_value(&root) {
+                    current_model = Some(model);
+                }
+            }
+        }
 
         if let Some(metadata) = is_header
             .then(|| parse_session_metadata_line(&line))
@@ -1860,6 +2174,7 @@ fn parse_token_session_lines<R: BufRead>(
                 event.duration_ms = response_duration_ms(parsed.response_boundary_ms, timestamp_ms);
                 parsed.response_boundary_ms = Some(timestamp_ms);
             }
+            event.model = current_model.clone();
             parsed.events.push(event);
         }
     }
@@ -2214,6 +2529,7 @@ fn parse_token_event_root(
         duration_ms: None,
         last,
         total,
+        model: None,
     })
 }
 
@@ -2907,6 +3223,80 @@ mod tests {
                 .total_tokens,
             350
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cc_switch_usage_metrics_match_semantics() {
+        let root = unique_temp_dir();
+        let sessions = root.join("sessions").join("2026").join("04").join("28");
+        fs::create_dir_all(&sessions).expect("create sessions dir");
+        let token_line = |ts: &str, input: u64, cached: u64, output: u64| {
+            serde_json::json!({
+                "timestamp": ts,
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": input,
+                            "cached_input_tokens": cached,
+                            "output_tokens": output,
+                            "reasoning_output_tokens": 0,
+                            "total_tokens": input + output
+                        }
+                    }
+                }
+            })
+            .to_string()
+        };
+        let turn = serde_json::json!({
+            "timestamp": "2026-04-28T06:00:00Z",
+            "type": "turn_context",
+            "payload": { "model": "gpt-5.5" }
+        })
+        .to_string();
+        fs::write(
+            sessions.join("rollout-metrics.jsonl"),
+            [
+                session_meta_line(
+                    "2026-04-28T05:00:00Z",
+                    "metrics-session",
+                    None,
+                    "/tmp/metrics",
+                    "gpt-5.5",
+                ),
+                turn,
+                token_line("2026-04-28T06:00:02Z", 1000, 200, 100),
+                token_line("2026-04-28T06:00:05Z", 2000, 400, 300),
+            ]
+            .join("\n"),
+        )
+        .expect("write metrics log");
+
+        let now = parse_timestamp("2026-04-28T07:00:00Z").expect("parse now");
+        let snapshot = scan_codex_token_usage_roots(&[root.join("sessions")], now);
+
+        let m = &snapshot.ranges.last24h;
+        assert_eq!(m.requests, 2);
+        assert_eq!(m.fresh_input_tokens, 1600);
+        assert_eq!(m.output_tokens, 300);
+        assert_eq!(m.cache_read_tokens, 400);
+        assert_eq!(m.cache_creation_tokens, 0);
+        // 真实消耗 = 新增输入 + 输出 + 缓存命中 = input + output = 2300
+        assert_eq!(m.real_total_tokens, 2300);
+        assert!((m.cache_hit_rate - 0.2).abs() < 1e-9);
+        assert!(m.total_cost_usd > 0.0);
+
+        let models = snapshot
+            .models_by_range
+            .get("last24h")
+            .expect("models for last24h");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model, "gpt-5.5");
+        assert_eq!(models[0].real_total_tokens, 2300);
+        assert!(!snapshot.daily_trend.is_empty());
 
         let _ = fs::remove_dir_all(root);
     }
